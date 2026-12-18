@@ -1,0 +1,48 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 28, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release binaries (RTX 4090 / sm_89)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "89",
+        "LECHATON_BUILD_APPS": "ON",
+        "LECHATON_BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "dev",
+      "displayName": "Release binaries and FP64 oracle tests (sm_75 + sm_89)",
+      "inherits": "release",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "75;89",
+        "LECHATON_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "sm120a",
+      "displayName": "Release binaries and tests (RTX 5090 / sm_120a)",
+      "inherits": "dev",
+      "binaryDir": "${sourceDir}/build-sm120a",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "120a"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "dev", "configurePreset": "dev" },
+    { "name": "sm120a", "configurePreset": "sm120a" }
+  ],
+  "testPresets": [
+    {
+      "name": "dev",
+      "configurePreset": "dev",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

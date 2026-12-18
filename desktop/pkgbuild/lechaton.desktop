@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=LeChatonFat
+Comment=Mistral 5 NemoChonk-Nano-95B CUDA Engine, Xenobrane Activation Flight, Affect Lab & 262K Space Map
+Exec=lechaton
+Icon=lechaton
+Terminal=false
+Categories=Development;Science;Utility;
+Keywords=llm;mistral;nemochonk;xenobrane;affect;cuda;
+StartupNotify=true
+StartupWMClass=lechaton

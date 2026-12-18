@@ -1,0 +1,15 @@
+add_executable(test_config_and_text test_config_and_text.cpp)
+lechaton_internal_includes(test_config_and_text)
+target_link_libraries(test_config_and_text PRIVATE lechaton_model lechaton_text)
+add_test(NAME config_and_text COMMAND test_config_and_text)
+
+add_executable(test_kernels_oracle test_kernels_oracle.cu)
+lechaton_internal_includes(test_kernels_oracle)
+lechaton_cuda_target(test_kernels_oracle)
+target_link_libraries(test_kernels_oracle PRIVATE lechaton_kernels lechaton_core CUDA::cudart)
+add_test(NAME kernels_oracle COMMAND test_kernels_oracle)
+
+add_executable(test_expert_cache test_expert_cache.cpp)
+lechaton_internal_includes(test_expert_cache)
+target_link_libraries(test_expert_cache PRIVATE lechaton_cache lechaton_core CUDA::cudart)
+add_test(NAME expert_cache COMMAND test_expert_cache)

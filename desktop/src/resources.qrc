@@ -1,0 +1,9 @@
+<RCC>
+    <qresource prefix="/">
+        <file>Main.qml</file>
+        <file>XenobraneTab.qml</file>
+        <file>AffectLabTab.qml</file>
+        <file>SpaceTab.qml</file>
+        <file>LiveOutputDrawer.qml</file>
+    </qresource>
+</RCC>

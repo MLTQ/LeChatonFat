@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#180a0e"/>
+      <stop offset="100%" stop-color="#0d0507"/>
+    </linearGradient>
+    <linearGradient id="peak" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#6b1424"/>
+      <stop offset="52%" stop-color="#cf3c4e"/>
+      <stop offset="100%" stop-color="#f7d388"/>
+    </linearGradient>
+    <linearGradient id="ribbon" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e879a8"/>
+      <stop offset="100%" stop-color="#f7d388"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="24" fill="url(#bg)" stroke="#cf3c4e" stroke-width="3"/>
+  <!-- Xenobrane Bordeaux fMRI silhouette with subtle cat ears -->
+  <path d="M18 88 Q30 78 38 42 Q44 58 64 56 Q84 58 90 42 Q98 78 110 88 Z"
+        fill="url(#peak)" opacity="0.92"/>
+  <!-- Warm champagne wireframe contour grid -->
+  <path d="M22 92 Q64 76 106 92" fill="none" stroke="#e8b882" stroke-width="2" opacity="0.72"/>
+  <path d="M28 78 Q64 62 100 78" fill="none" stroke="#e8b882" stroke-width="1.6" opacity="0.55"/>
+  <!-- Champagne Gold + Rose Xenobrane thought-flight ribbon -->
+  <path d="M26 70 C44 48, 66 82, 98 44" fill="none" stroke="url(#ribbon)" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="98" cy="44" r="6" fill="#fff5f5" stroke="#e4b267" stroke-width="2.5"/>
+</svg>

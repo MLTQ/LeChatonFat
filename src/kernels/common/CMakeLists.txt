@@ -1,0 +1,3 @@
+add_library(lechaton_kernels_common INTERFACE)
+target_include_directories(lechaton_kernels_common INTERFACE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(lechaton_kernels_common INTERFACE CUDA::cudart)

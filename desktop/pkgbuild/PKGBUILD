@@ -1,0 +1,25 @@
+pkgname=lechaton
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Native Qt Quick desktop launcher, Live Xenobrane Activation Flight, Affect Lab & 262K Space Map for LeChatonFat (Mistral 5 NemoChonk CUDA engine)'
+arch=('x86_64')
+license=('Apache-2.0')
+depends=('qt6-base' 'qt6-declarative' 'qt6-wayland')
+makedepends=('gcc' 'make')
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/.."
+  ./bin/build
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 build/lechaton "$pkgdir/usr/bin/lechaton"
+  if [ -f ../LICENSE ]; then
+    install -Dm644 ../LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+  install -Dm644 "$startdir/lechaton.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/lechaton.svg"
+  install -Dm644 "$startdir/lechaton.desktop" "$pkgdir/usr/share/applications/lechaton.desktop"
+}
