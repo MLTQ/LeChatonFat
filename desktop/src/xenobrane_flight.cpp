@@ -1,6 +1,9 @@
 #include "xenobrane_flight.h"
+#ifndef DIRECT_XENOBRANE_SOURCE
 #include "tap_scope.h"
+#endif
 
+#include <QCursor>
 #include <QFile>
 #include <QFileInfo>
 #include <QFontMetrics>
@@ -9,8 +12,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMouseEvent>
+#include <QNetworkRequest>
 #include <QPainter>
-#include <QRadialGradient>
+#include <QUrl>
 #include <QVariantMap>
 #include <QWheelEvent>
 
@@ -18,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <numeric>
+#include <unordered_map>
 
 namespace {
 
@@ -25,8 +30,18 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr float kLatScale = 0.46f * kPi;
 constexpr float kSX = 1.68f;
 constexpr float kSZ = 0.94f;
-constexpr float kHScale = 0.88f;
-constexpr float kYBase = -0.34f;
+constexpr float kYBase = -0.30f;
+constexpr float kActiveHScale = 0.86f;
+constexpr float kGhostHScale = 0.68f;
+constexpr float kCanopyYOff = 0.12f;
+constexpr float kCanopyHScale = 0.44f;
+
+constexpr const char *kDomainPalette[20] = {
+    "#38bdf8", "#a78bfa", "#fb7185", "#fbbf24", "#34d399",
+    "#22d3ee", "#f472b6", "#fb923c", "#60a5fa", "#c084fc",
+    "#f87171", "#facc15", "#4ade80", "#2dd4bf", "#818cf8",
+    "#e879f9", "#fda4af", "#fde047", "#67e8f9", "#86efac",
+};
 
 inline float clampf(float v, float lo, float hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -158,6 +173,61 @@ QString cleanTokChip(const QString &s) {
     return out;
 }
 
+QString shortDomainName(const QString &d) {
+    const int amp = d.indexOf('&');
+    QString out = (amp > 0) ? d.left(amp).trimmed() : d.trimmed();
+    if (out.size() > 18) out = out.left(18);
+    return out;
+}
+
+inline std::uint16_t f32ToF16Bits(float v) {
+    if (!std::isfinite(v)) return 0u;
+    std::uint32_t bits = 0u;
+    std::memcpy(&bits, &v, sizeof(float));
+    const std::uint32_t sign = (bits >> 16) & 0x8000u;
+    int exp = int((bits >> 23) & 0xFFu) - 127 + 15;
+    std::uint32_t mant = bits & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<std::uint16_t>(sign);
+        mant |= 0x800000u;
+        const int shift = 14 - exp;
+        const std::uint32_t sub = (mant + (1u << (shift - 1))) >> shift;
+        return static_cast<std::uint16_t>(sign | sub);
+    }
+    if (exp >= 31) {
+        return static_cast<std::uint16_t>(sign | 0x7BFFu);  // clamp to max finite FP16
+    }
+    std::uint32_t halfMant = (mant + 0x1000u) >> 13;
+    if (halfMant == 0x400u) {
+        halfMant = 0u;
+        ++exp;
+        if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7BFFu);
+    }
+    return static_cast<std::uint16_t>(sign | (std::uint32_t(exp) << 10) | halfMant);
+}
+
+inline float f16BitsToF32(std::uint16_t h) {
+    const std::uint32_t sign = std::uint32_t(h & 0x8000u) << 16;
+    const std::uint32_t exp = (h >> 10) & 0x1Fu;
+    const std::uint32_t mant = h & 0x3FFu;
+    std::uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            const float f = std::ldexp(float(mant), -24);
+            return (sign != 0u) ? -f : f;
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.f;
+    std::memcpy(&out, &bits, sizeof(float));
+    return out;
+}
+
 }  // namespace
 
 XenobraneFlightItem::XenobraneFlightItem(QQuickItem *parent)
@@ -168,48 +238,54 @@ XenobraneFlightItem::XenobraneFlightItem(QQuickItem *parent)
     setAntialiasing(true);
 
     initUnitGrids();
+    m_kernDen.assign(kCoarseGrid, 0.f);
+    m_coarseCan.assign(kCoarseGrid, 0.f);
+    m_coarseAct.assign(kCoarseGrid, 0.f);
     m_curZCan.assign(kNGrid, 0.f);
     m_curZAct.assign(kNGrid, 0.f);
 
-    m_timer.setInterval(16);  // ~60 FPS smooth morph, orbit, beacon pulse, and live flight!
+    m_peakDwellTimer.setSingleShot(true);
+    connect(&m_peakDwellTimer, &QTimer::timeout, this, &XenobraneFlightItem::firePeakDecodeNow);
+
+    m_timer.setInterval(16);  // ~60 FPS smooth morph, stack sweep, beacon pulse, and live flight
     connect(&m_timer, &QTimer::timeout, this, &XenobraneFlightItem::tickAnimation);
     m_timer.start();
 }
 
-XenobraneFlightItem::~XenobraneFlightItem() = default;
-
-void XenobraneFlightItem::initUnitGrids() {
-    auto build = [](int nLon, int nLat, std::vector<float> &V) {
-        V.resize(static_cast<std::size_t>(nLon * nLat * 3));
-        for (int j = 0; j < nLat; ++j) {
-            const float lat = (-0.46f + (0.92f * float(j)) / float(nLat - 1)) * kPi;
-            const float cl = std::cos(lat), sl = std::sin(lat);
-            for (int i = 0; i < nLon; ++i) {
-                const float lon = (-1.f + (2.f * float(i)) / float(nLon - 1)) * kPi;
-                const int g = (j * nLon + i) * 3;
-                V[g] = cl * std::cos(lon);
-                V[g + 1] = cl * std::sin(lon);
-                V[g + 2] = sl;
-            }
-        }
-    };
-    build(kLowLon, kLowLat, m_vGridLow);
-    build(kNLon, kNLat, m_vGridFull);
+XenobraneFlightItem::~XenobraneFlightItem() {
+    clearPeakDecodeState();
 }
 
+void XenobraneFlightItem::initUnitGrids() {
+    m_vGridCoarse.resize(static_cast<std::size_t>(kCoarseGrid * 3));
+    for (int j = 0; j < kCoarseLat; ++j) {
+        const float lat = (-0.46f + (0.92f * float(j)) / float(kCoarseLat - 1)) * kPi;
+        const float cl = std::cos(lat), sl = std::sin(lat);
+        for (int i = 0; i < kCoarseLon; ++i) {
+            const float lon = (-1.f + (2.f * float(i)) / float(kCoarseLon - 1)) * kPi;
+            const int g = (j * kCoarseLon + i) * 3;
+            m_vGridCoarse[g] = cl * std::cos(lon);
+            m_vGridCoarse[g + 1] = cl * std::sin(lon);
+            m_vGridCoarse[g + 2] = sl;
+        }
+    }
+}
+
+#ifndef DIRECT_XENOBRANE_SOURCE
 void XenobraneFlightItem::setSource(TapScopeItem *src) {
     if (m_source == src) return;
     if (m_source) disconnect(m_source, nullptr, this, nullptr);
     m_source = src;
     if (m_source) {
         connect(m_source, &TapScopeItem::xenobraneTapReady, this,
-                [this](const std::vector<float> &taps, int hDim, int tokId, const QString &tokText,
-                       int pos, bool inThinking, bool isPrefill) {
-                    ingestLiveTap(taps, hDim, tokId, tokText, pos, inThinking, isPrefill);
+                [this](const std::vector<float> &taps, int nTaps, int hDim, int tokId,
+                       const QString &tokText, int pos, bool inThinking, bool isPrefill) {
+                    ingestLiveTap(taps, nTaps, hDim, tokId, tokText, pos, inThinking, isPrefill);
                 });
     }
     emit sourceChanged();
 }
+#endif
 
 void XenobraneFlightItem::setPackPath(const QString &path) {
     if (m_packPath == path) return;
@@ -218,9 +294,66 @@ void XenobraneFlightItem::setPackPath(const QString &path) {
     loadPackFile();
 }
 
+void XenobraneFlightItem::setDecodeEndpoint(const QString &url) {
+    const QString trimmed = url.trimmed();
+    if (m_decodeEndpoint == trimmed) return;
+    m_decodeEndpoint = trimmed;
+    if (m_decodeEndpoint.isEmpty()) {
+        m_peakDwellTimer.stop();
+        m_dwellTargetKey.clear();
+    }
+    emit decodeEndpointChanged();
+    if (m_hoverActive && m_hoverSurfaceValid && !m_decodeEndpoint.isEmpty()) {
+        updateSurfaceHover();
+    }
+}
+
+void XenobraneFlightItem::setSelfIeEnabled(bool v) {
+    if (m_selfIeEnabled == v) return;
+    m_selfIeEnabled = v;
+    if (!m_selfIeEnabled) {
+        m_peakDwellTimer.stop();
+        m_dwellTargetKey.clear();
+        m_activePeakKey.clear();
+    }
+    emit viewChanged();
+    if (m_hoverActive && m_hoverSurfaceValid) {
+        updateSurfaceHover();
+    } else {
+        update();
+    }
+}
+
+void XenobraneFlightItem::setGenerationBusy(bool v) {
+    if (m_generationBusy == v) return;
+    m_generationBusy = v;
+    emit viewChanged();
+    if (!m_generationBusy) {
+        // Generation just completed: flush any throttled ribbon/frame updates immediately
+        if (m_tokenListDirty) {
+            m_tokenListDirty = false;
+            rebuildTokenList();
+        }
+        if (m_liveFrameDirty && m_liveFollow && !m_playingFlight) {
+            m_liveFrameDirty = false;
+            syncFrame(true);
+            update();
+        }
+        // If user is currently hovering an active peak, kick off SelfIE decode right away now that GPU is idle!
+        if (m_hoverActive && m_hoverSurfaceValid && m_selfIeEnabled && !m_decodeEndpoint.isEmpty()) {
+            updateSurfaceHover();
+        }
+    } else {
+        // Pause pending dwell timer while GPU is busy generating so we don't spam busy HTTP probes
+        m_peakDwellTimer.stop();
+        m_dwellTargetKey.clear();
+    }
+}
+
 void XenobraneFlightItem::setAccentColor(const QColor &c) {
     if (m_accent == c) return;
     m_accent = c;
+    m_fbDirty = true;
     emit accentColorChanged();
     update();
 }
@@ -229,8 +362,21 @@ bool XenobraneFlightItem::isLiveFit() const {
     return m_pack && m_pack->isLiveFit;
 }
 
+int XenobraneFlightItem::numTaps() const {
+    return m_pack ? m_pack->numTaps : 4;
+}
+
+int XenobraneFlightItem::conceptCount() const {
+    return m_pack ? m_pack->numConcepts : 0;
+}
+
+QStringList XenobraneFlightItem::tapLabels() const {
+    if (m_pack) return m_pack->tapLabels;
+    return {"D0·L9", "D1·L19", "D2·L29", "D3·L39"};
+}
+
 QString XenobraneFlightItem::famTag() const {
-    return m_pack ? m_pack->famTag : QString("6-Family Frontier Xenobrane");
+    return m_pack ? m_pack->famTag : QString("Xenobrane Cortical Stack");
 }
 
 QString XenobraneFlightItem::modeText() const {
@@ -238,12 +384,28 @@ QString XenobraneFlightItem::modeText() const {
 }
 
 QString XenobraneFlightItem::probeCosSummary() const {
-    if (!m_pack) return "";
-    return QString("D0:%1 · D1:%2 · D2:%3 · D3:%4")
-        .arg(m_pack->probeCos[0], 0, 'f', 2)
-        .arg(m_pack->probeCos[1], 0, 'f', 2)
-        .arg(m_pack->probeCos[2], 0, 'f', 2)
-        .arg(m_pack->probeCos[3], 0, 'f', 2);
+    if (!m_pack || m_pack->probeCos.empty()) return "";
+    const int nt = m_pack->numTaps;
+    if (nt <= 4) {
+        QStringList parts;
+        parts.reserve(nt);
+        for (int d = 0; d < nt; ++d) {
+            parts.push_back(QString("D%1:%2").arg(d).arg(m_pack->probeCos[d], 0, 'f', 2));
+        }
+        return parts.join(" · ");
+    }
+    int bestD = 0;
+    float bestCos = m_pack->probeCos[0];
+    for (int d = 1; d < nt; ++d) {
+        if (m_pack->probeCos[d] > bestCos) {
+            bestCos = m_pack->probeCos[d];
+            bestD = d;
+        }
+    }
+    const QString lbl = (bestD < m_pack->tapLabels.size())
+                            ? m_pack->tapLabels[bestD]
+                            : QString("L%1").arg(bestD);
+    return QString("%1L · peak %2 (%3)").arg(nt).arg(bestCos, 0, 'f', 2).arg(lbl);
 }
 
 void XenobraneFlightItem::reloadPack() { loadPackFile(); }
@@ -251,7 +413,11 @@ void XenobraneFlightItem::reloadPack() { loadPackFile(); }
 void XenobraneFlightItem::loadPackFile() {
     if (m_packPath.isEmpty() || !QFileInfo::exists(m_packPath)) {
         m_pack.reset();
+        m_activeGhosts.clear();
+        m_hoverSurfaceValid = false;
+        m_hoverSpikes.clear();
         m_statusText = "No Xenobrane pack found — click FIT PLATO'S KEY or run tools/fit_xenobrane.py";
+        m_fbDirty = true;
         emit packChanged();
         update();
         return;
@@ -288,7 +454,7 @@ void XenobraneFlightItem::loadPackFile() {
     std::uint32_t ver = 0, nConcepts = 0, kDim = 0, nTaps = 0, hDim = 0, flags = 0, metaBytes = 0;
     if (!readU32(ver) || !readU32(nConcepts) || !readU32(kDim) || !readU32(nTaps) ||
         !readU32(hDim) || !readU32(flags) || !readU32(metaBytes) || ver != 1 ||
-        nConcepts == 0 || kDim != 64 || nTaps != 4) {
+        nConcepts == 0 || kDim != 64 || nTaps == 0 || nTaps > kMaxTaps || hDim == 0) {
         m_statusText = "Unsupported XBRN header version or dimensions";
         emit packChanged();
         return;
@@ -310,24 +476,27 @@ void XenobraneFlightItem::loadPackFile() {
 
     const std::size_t C = nConcepts;
     const std::size_t K = kDim;
+    const std::size_t T = nTaps;
     const std::size_t H = hDim;
+    pk->tapBlocks.resize(T);
+    pk->probeCos.resize(T);
     pk->lon.resize(C);
     pk->lat.resize(C);
     pk->canopyH.resize(C);
     pk->uXeno.resize(C * K);
-    pk->muX.resize(4 * H);
-    pk->wPk.resize(4 * H * K);
-    pk->muT.resize(4 * K);
+    pk->muX.resize(T * H);
+    pk->wPk.resize(T * H * K);
+    pk->muT.resize(T * K);
 
-    if (!readBytes(pk->tapBlocks.data(), 4 * sizeof(int)) ||
-        !readBytes(pk->probeCos.data(), 4 * sizeof(float)) ||
+    if (!readBytes(pk->tapBlocks.data(), T * sizeof(int)) ||
+        !readBytes(pk->probeCos.data(), T * sizeof(float)) ||
         !readBytes(pk->lon.data(), C * sizeof(float)) ||
         !readBytes(pk->lat.data(), C * sizeof(float)) ||
         !readBytes(pk->canopyH.data(), C * sizeof(float)) ||
         !readBytes(pk->uXeno.data(), C * K * sizeof(float)) ||
-        !readBytes(pk->muX.data(), 4 * H * sizeof(float)) ||
-        !readBytes(pk->wPk.data(), 4 * H * K * sizeof(float)) ||
-        !readBytes(pk->muT.data(), 4 * K * sizeof(float)) ||
+        !readBytes(pk->muX.data(), T * H * sizeof(float)) ||
+        !readBytes(pk->wPk.data(), T * H * K * sizeof(float)) ||
+        !readBytes(pk->muT.data(), T * K * sizeof(float)) ||
         p + metaBytes > end) {
         m_statusText = "Truncated XBRN pack";
         emit packChanged();
@@ -336,8 +505,39 @@ void XenobraneFlightItem::loadPackFile() {
 
     const QJsonObject meta =
         QJsonDocument::fromJson(QByteArray(reinterpret_cast<const char *>(p), int(metaBytes))).object();
-    pk->famTag = meta.value("fam_tag").toString("6-Family Frontier Xenobrane");
+    pk->famTag = meta.value("fam_tag").toString("Xenobrane Consensus");
     pk->modeText = meta.value("mode").toString(pk->isLiveFit ? "Live Plato's Key" : "Bootstrap");
+
+    // Optional tap_labels array (backward-compatible fallback to "D{d}·L{tapBlocks[d]}")
+    const QJsonArray lblArr = meta.value("tap_labels").toArray();
+    pk->tapLabels.reserve(int(T));
+    for (std::size_t d = 0; d < T; ++d) {
+        QString lbl;
+        if (int(d) < lblArr.size()) lbl = lblArr[int(d)].toString().trimmed();
+        if (lbl.isEmpty()) lbl = QString("D%1·L%2").arg(d).arg(pk->tapBlocks[d]);
+        pk->tapLabels.push_back(lbl);
+    }
+
+    // Optional domains array: [{"n","c","lon","lat"}]
+    std::unordered_map<std::string, int> domMap;
+    const QJsonArray domArr = meta.value("domains").toArray();
+    const bool hasExplicitDomains = !domArr.isEmpty();
+    if (hasExplicitDomains) {
+        pk->domains.reserve(static_cast<std::size_t>(domArr.size()));
+        for (int i = 0; i < domArr.size(); ++i) {
+            const auto dobj = domArr[i].toObject();
+            DomainMeta dm;
+            dm.name = dobj.value("n").toString(QString("Domain %1").arg(i));
+            const QString colStr = dobj.value("c").toString(kDomainPalette[i % 20]);
+            dm.color = QColor(colStr);
+            if (!dm.color.isValid()) dm.color = QColor(kDomainPalette[i % 20]);
+            dm.lon = float(dobj.value("lon").toDouble(0.0));
+            dm.lat = float(dobj.value("lat").toDouble(0.0));
+            domMap[dm.name.toStdString()] = int(pk->domains.size());
+            pk->domains.push_back(dm);
+        }
+    }
+
     const QJsonArray carr = meta.value("concepts").toArray();
     pk->concepts.resize(C);
     for (std::size_t i = 0; i < C; ++i) {
@@ -346,11 +546,24 @@ void XenobraneFlightItem::loadPackFile() {
         pk->concepts[i].fullName = obj.value("fn").toString(pk->concepts[i].name);
         pk->concepts[i].domain = obj.value("d").toString("General");
         pk->concepts[i].isXeno = obj.value("x").toInt(0) != 0;
+
+        const std::string dKey = pk->concepts[i].domain.toStdString();
+        auto it = domMap.find(dKey);
+        if (it == domMap.end()) {
+            const int idx = int(pk->domains.size());
+            DomainMeta dm;
+            dm.name = pk->concepts[i].domain;
+            dm.color = QColor(kDomainPalette[idx % 20]);
+            domMap[dKey] = idx;
+            pk->domains.push_back(dm);
+            pk->concepts[i].domainIdx = idx;
+        } else {
+            pk->concepts[i].domainIdx = it->second;
+        }
     }
 
-    // Build 3D unit-sphere coordinates + 36x18 spatial hash buckets
+    // Build 3D unit-sphere coordinates
     pk->cU3.resize(C * 3);
-    pk->bins.assign(kBLon * kBLat, {});
     for (std::size_t i = 0; i < C; ++i) {
         const float lon = pk->lon[i] * kPi;
         const float lat = pk->lat[i] * kLatScale;
@@ -358,121 +571,302 @@ void XenobraneFlightItem::loadPackFile() {
         pk->cU3[i * 3 + 0] = cl * std::cos(lon);
         pk->cU3[i * 3 + 1] = cl * std::sin(lon);
         pk->cU3[i * 3 + 2] = std::sin(lat);
+    }
 
-        const int bi = std::clamp(int((pk->lon[i] + 1.f) * 0.5f * kBLon), 0, kBLon - 1);
-        const int bj = std::clamp(int((pk->lat[i] + 1.f) * 0.5f * kBLat), 0, kBLat - 1);
-        pk->bins[bj * kBLon + bi].push_back(int(i));
+    // Synthesize spherical mean centroids for domains if pack metadata omitted explicit domains
+    if (!hasExplicitDomains && !pk->domains.empty()) {
+        const std::size_t nD = pk->domains.size();
+        std::vector<double> sx(nD, 0.0), sy(nD, 0.0), sz(nD, 0.0);
+        std::vector<int> cnt(nD, 0);
+        for (std::size_t i = 0; i < C; ++i) {
+            const int di = pk->concepts[i].domainIdx;
+            if (di >= 0 && std::size_t(di) < nD) {
+                sx[di] += pk->cU3[i * 3 + 0];
+                sy[di] += pk->cU3[i * 3 + 1];
+                sz[di] += pk->cU3[i * 3 + 2];
+                cnt[di]++;
+            }
+        }
+        for (std::size_t di = 0; di < nD; ++di) {
+            if (cnt[di] > 0) {
+                const double norm = std::max(1e-8, std::sqrt(sx[di] * sx[di] + sy[di] * sy[di] + sz[di] * sz[di]));
+                unitToLonLat(float(sx[di] / norm), float(sy[di] / norm), float(sz[di] / norm),
+                             pk->domains[di].lon, pk->domains[di].lat);
+            }
+        }
+    }
+
+    // Reset flight steps & hover state when switching packs
+    clearPeakDecodeState();
+    m_tapPinv.assign(T, {});
+    m_liveFrameDirty = false;
+    m_tokenListDirty = false;
+    m_steps.clear();
+    m_flightTokens.clear();
+    m_lastIngestedPos = -1;
+    m_playingFlight = false;
+    m_playingOrbit = false;
+    m_playT = 0.0;
+    m_pinnedConceptId = -1;
+    m_sidebarHoverId = -1;
+    m_hoverSurfaceValid = false;
+    m_hoverSpikes.clear();
+    m_hoverConcepts.clear();
+    m_hoverText.clear();
+
+    // Precompute <=512 stratified landmark concept indices for fast O(512) token-ribbon attractor updates
+    m_attrLandmarks.clear();
+    if (C <= 512) {
+        m_attrLandmarks.resize(C);
+        std::iota(m_attrLandmarks.begin(), m_attrLandmarks.end(), 0);
+    } else {
+        m_attrLandmarks.reserve(512);
+        const double step = double(C) / 512.0;
+        for (int m = 0; m < 512; ++m) {
+            m_attrLandmarks.push_back(std::min(int(C) - 1, int(std::floor(m * step))));
+        }
     }
 
     m_pack = pk;
     m_curRes.assign(C, 0.f);
     m_rawSims.assign(C, 0.f);
-    m_statusText = QString("%1 · %2 concepts · %3")
+    m_tmpSims.assign(C, 0.f);
+    // Start near NemoChonk's conceptual peak (~35% depth: D1 for 4-tap, D2 for 8-tap)
+    const double idealDepth = (pk->numTaps >= 6) ? std::round(double(pk->numTaps - 1) * 0.35) : 1.0;
+    m_depthT = std::clamp(idealDepth, 0.0, double(std::max(0, pk->numTaps - 1)));
+    m_kernSig = -1.f;
+    m_canopyDirty = true;
+    m_fbDirty = true;
+
+    m_statusText = QString("%1 · %2 concepts · %3L · %4")
                        .arg(QFileInfo(m_packPath).fileName())
                        .arg(C)
+                       .arg(T)
                        .arg(pk->isLiveFit ? "LIVE CORTICAL FIT" : "BOOTSTRAP");
-    m_canopyDirty = true;
-    m_terrainDirty = true;
     rebuildCanopyGrid();
+    refreshSearchResults();
     syncFrame(true);
+    emit flightTokensChanged();
     emit packChanged();
+    emit viewChanged();
+    emit hoverChanged();
     update();
 }
 
-void XenobraneFlightItem::evalFieldOnGrid(const std::vector<float> &vGrid, int nLon, int nLat,
-                                          const std::vector<float> &weights, float kappa,
-                                          std::vector<float> &outArr) const {
+void XenobraneFlightItem::ensureKernel(float deg) {
     if (!m_pack) return;
     const auto &pk = *m_pack;
     const int C = pk.numConcepts;
-    const float cosCut = std::max(-1.f, 1.f - 10.f / kappa);
-    const float thetaCut = std::acos(cosCut);
-    const int dLatBins = std::min(kBLat, int(std::ceil(thetaCut / (0.92f * kPi / float(kBLat)))) + 1);
-    const bool useBuckets = thetaCut < 0.72f;
+    if (std::abs(m_kernSig - deg) < 1e-4f && static_cast<int>(m_kernOff.size()) == C + 1) {
+        return;
+    }
+    m_kernSig = deg;
 
-    outArr.resize(static_cast<std::size_t>(nLon * nLat));
-    std::vector<int> candBuf(static_cast<std::size_t>(C));
-    std::vector<float> dotBuf(static_cast<std::size_t>(C));
+    const float rad = deg * kPi / 180.f;
+    const float kappa = 1.f / std::max(1e-5f, rad * rad);
+    const float thetaCut = std::min(0.65f, rad * 2.65f);
+    const float dCut = std::cos(thetaCut);
+    const int rLat = std::min(kCoarseLat >> 1, int(std::ceil(thetaCut / (0.92f * kPi / float(kCoarseLat - 1)))) + 1);
 
-    for (int j = 0; j < nLat; ++j) {
-        const float latNorm = -1.f + (2.f * float(j)) / float(nLat - 1);
-        const float cosLat = std::max(0.14f, std::cos(latNorm * kLatScale));
-        const int bj0 = std::clamp(int((latNorm + 1.f) * 0.5f * kBLat), 0, kBLat - 1);
-        const int dLonBins = std::min(kBLon >> 1, int(std::ceil(thetaCut / ((2.f * kPi / float(kBLon)) * cosLat))) + 1);
-        const int jMin = std::max(0, bj0 - dLatBins);
-        const int jMax = std::min(kBLat - 1, bj0 + dLatBins);
+    m_kernDen.assign(kCoarseGrid, 0.f);
+    m_kernOff.resize(static_cast<std::size_t>(C + 1));
+    m_kernCell.clear();
+    m_kernW.clear();
+    m_kernCell.reserve(static_cast<std::size_t>(C) * 28);
+    m_kernW.reserve(static_cast<std::size_t>(C) * 28);
 
-        for (int i = 0; i < nLon; ++i) {
-            const int g = j * nLon + i;
-            const float gx = vGrid[g * 3 + 0];
-            const float gy = vGrid[g * 3 + 1];
-            const float gz = vGrid[g * 3 + 2];
+    const float dLonStep = (2.f * kPi) / float(kCoarseLon - 1);
+    for (int p = 0; p < C; ++p) {
+        m_kernOff[static_cast<std::size_t>(p)] = static_cast<int>(m_kernCell.size());
+        const float ux = pk.cU3[static_cast<std::size_t>(p) * 3 + 0];
+        const float uy = pk.cU3[static_cast<std::size_t>(p) * 3 + 1];
+        const float uz = pk.cU3[static_cast<std::size_t>(p) * 3 + 2];
+        const int j0 = std::clamp(int(std::round((pk.lat[p] + 1.f) * 0.5f * float(kCoarseLat - 1))), 0, kCoarseLat - 1);
+        const int i0 = std::clamp(int(std::round((pk.lon[p] + 1.f) * 0.5f * float(kCoarseLon - 1))), 0, kCoarseLon - 1);
+        const float cosL = std::max(0.18f, std::cos(pk.lat[p] * kLatScale));
+        const int rLon = int(std::ceil(thetaCut / (dLonStep * cosL))) + 1;
+        const bool fullWrap = (rLon * 2 + 1 >= kCoarseLon);
+        const int jMin = std::max(0, j0 - rLat);
+        const int jMax = std::min(kCoarseLat - 1, j0 + rLat);
 
-            float dm = -2.f;
-            int nCand = 0;
-            if (useBuckets) {
-                const float lonNorm = -1.f + (2.f * float(i)) / float(nLon - 1);
-                const int bi0 = std::clamp(int((lonNorm + 1.f) * 0.5f * kBLon), 0, kBLon - 1);
-                for (int bj = jMin; bj <= jMax; ++bj) {
-                    const int rowOff = bj * kBLon;
-                    for (int db = -dLonBins; db <= dLonBins; ++db) {
-                        const int bi = (bi0 + db + kBLon) % kBLon;
-                        for (int p : pk.bins[rowOff + bi]) {
-                            const float d = gx * pk.cU3[p * 3] + gy * pk.cU3[p * 3 + 1] + gz * pk.cU3[p * 3 + 2];
-                            if (d > dm) dm = d;
-                            candBuf[nCand] = p;
-                            dotBuf[nCand] = d;
-                            ++nCand;
+        for (int j = jMin; j <= jMax; ++j) {
+            const int row = j * kCoarseLon;
+            if (fullWrap) {
+                for (int i = 0; i < kCoarseLon; ++i) {
+                    const int g = row + i;
+                    const float d = ux * m_vGridCoarse[g * 3] + uy * m_vGridCoarse[g * 3 + 1] + uz * m_vGridCoarse[g * 3 + 2];
+                    if (d >= dCut) {
+                        const float w = std::exp(kappa * (d - 1.f));
+                        if (w > 0.012f) {
+                            m_kernCell.push_back(g);
+                            m_kernW.push_back(w);
+                            m_kernDen[static_cast<std::size_t>(g)] += w;
+                        }
+                    }
+                }
+            } else {
+                for (int di = -rLon; di <= rLon; ++di) {
+                    const int i = (i0 + di + kCoarseLon) % kCoarseLon;
+                    const int g = row + i;
+                    const float d = ux * m_vGridCoarse[g * 3] + uy * m_vGridCoarse[g * 3 + 1] + uz * m_vGridCoarse[g * 3 + 2];
+                    if (d >= dCut) {
+                        const float w = std::exp(kappa * (d - 1.f));
+                        if (w > 0.012f) {
+                            m_kernCell.push_back(g);
+                            m_kernW.push_back(w);
+                            m_kernDen[static_cast<std::size_t>(g)] += w;
                         }
                     }
                 }
             }
-            if (!useBuckets || nCand == 0) {
-                dm = -2.f;
-                nCand = C;
-                for (int p = 0; p < C; ++p) {
-                    const float d = gx * pk.cU3[p * 3] + gy * pk.cU3[p * 3 + 1] + gz * pk.cU3[p * 3 + 2];
-                    if (d > dm) dm = d;
-                    candBuf[p] = p;
-                    dotBuf[p] = d;
-                }
-            }
-
-            const float dCut = dm - 10.f / kappa;
-            float sw = 0.f, sV = 0.f;
-            for (int k = 0; k < nCand; ++k) {
-                const float d = dotBuf[k];
-                if (d >= dCut) {
-                    const float w = std::exp(kappa * (d - dm));
-                    sw += w;
-                    sV += w * weights[static_cast<std::size_t>(candBuf[k])];
-                }
-            }
-            outArr[g] = sV / (sw + 1e-12f);
         }
+    }
+    m_kernOff[static_cast<std::size_t>(C)] = static_cast<int>(m_kernCell.size());
+}
+
+void XenobraneFlightItem::evalCoarseField(const std::vector<float> &weights,
+                                          std::vector<float> &outCoarse) const {
+    if (!m_pack) return;
+    const int C = m_pack->numConcepts;
+    outCoarse.assign(kCoarseGrid, 0.f);
+    if (static_cast<int>(m_kernOff.size()) != C + 1) return;
+
+    const int *off = m_kernOff.data();
+    const int *cells = m_kernCell.data();
+    const float *kw = m_kernW.data();
+    float *out = outCoarse.data();
+
+    for (int p = 0; p < C; ++p) {
+        const float wp = weights[static_cast<std::size_t>(p)];
+        if (wp <= 1e-4f) continue;
+        const int a = off[p];
+        const int b = off[p + 1];
+        for (int m = a; m < b; ++m) {
+            out[cells[m]] += kw[m] * wp;
+        }
+    }
+
+    float mx = 1e-5f;
+    for (int g = 0; g < kCoarseGrid; ++g) {
+        const float v = out[g] / (m_kernDen[static_cast<std::size_t>(g)] + 0.08f);
+        out[g] = v;
+        if (v > mx) mx = v;
+    }
+    const float inv = 1.f / std::max(0.22f, mx);
+    for (int g = 0; g < kCoarseGrid; ++g) {
+        out[g] = std::min(1.08f, out[g] * inv);
     }
 }
 
-void XenobraneFlightItem::evalAdaptiveField(const std::vector<float> &weights, float deg,
-                                            std::vector<float> &outFull) const {
-    const float rad = deg * kPi / 180.f;
-    const float kappa = 1.f / std::max(1e-5f, rad * rad);
-    if (deg >= 6.0f) {
-        std::vector<float> low;
-        evalFieldOnGrid(m_vGridLow, kLowLon, kLowLat, weights, kappa, low);
-        upsampleBicubic(low, kLowLon, kLowLat, outFull, kNLon, kNLat);
-    } else {
-        evalFieldOnGrid(m_vGridFull, kNLon, kNLat, weights, kappa, outFull);
+void XenobraneFlightItem::sampleZ64(double tVal, double lVal, float outZ[64]) const {
+    if (!m_pack || m_steps.empty()) {
+        std::fill(outZ, outZ + 64, 0.f);
+        return;
+    }
+    const int nT = static_cast<int>(m_steps.size());
+    const int nL = m_pack->numTaps;
+    const double ct = std::clamp(tVal, 0.0, double(nT - 1));
+    const double cl = std::clamp(lVal, 0.0, double(std::max(0, nL - 1)));
+
+    const int t0 = std::clamp(int(std::floor(ct)), 0, nT - 1);
+    const int t1 = std::min(nT - 1, t0 + 1);
+    const float ut = float(ct - double(t0));
+
+    const int l0 = std::clamp(int(std::floor(cl)), 0, nL - 1);
+    const int l1 = std::min(nL - 1, l0 + 1);
+    const float ul = float(cl - double(l0));
+
+    const auto &z00 = m_steps[static_cast<std::size_t>(t0)].emaZ[static_cast<std::size_t>(l0)];
+    const auto &z10 = m_steps[static_cast<std::size_t>(t1)].emaZ[static_cast<std::size_t>(l0)];
+    const auto &z01 = m_steps[static_cast<std::size_t>(t0)].emaZ[static_cast<std::size_t>(l1)];
+    const auto &z11 = m_steps[static_cast<std::size_t>(t1)].emaZ[static_cast<std::size_t>(l1)];
+
+    float sq = 0.f;
+    for (int k = 0; k < 64; ++k) {
+        const float v0 = z00[k] * (1.f - ut) + z10[k] * ut;
+        const float v1 = z01[k] * (1.f - ut) + z11[k] * ut;
+        const float v = v0 * (1.f - ul) + v1 * ul;
+        outZ[k] = v;
+        sq += v * v;
+    }
+    const float inv = 1.f / std::max(1e-8f, std::sqrt(sq));
+    for (int k = 0; k < 64; ++k) outZ[k] *= inv;
+}
+
+void XenobraneFlightItem::evalZ64ToCoarse(const float z64[64], std::vector<float> &outCoarse,
+                                          bool captureTop10) {
+    if (!m_pack) return;
+    const auto &pk = *m_pack;
+    const int C = pk.numConcepts;
+    const float *uBase = pk.uXeno.data();
+    float *sims = captureTop10 ? m_rawSims.data() : m_tmpSims.data();
+
+    float meanR = 0.f;
+    for (int i = 0; i < C; ++i) {
+        const float *u = uBase + static_cast<std::size_t>(i) * 64;
+        float dot = 0.f;
+        for (int k = 0; k < 64; ++k) dot += u[k] * z64[k];
+        sims[i] = dot;
+        meanR += dot;
+    }
+    meanR /= float(C);
+
+    // Keep m_curRes storing the active layer's spike weights when captureTop10 is true;
+    // for ghost layers use a scratch buffer so hover-to-focus always sees active layer weights!
+    std::vector<float> ghostRes;
+    std::vector<float> &resBuf = captureTop10 ? m_curRes : ghostRes;
+    if (!captureTop10) resBuf.resize(static_cast<std::size_t>(C));
+
+    float maxEx = 0.08f;
+    for (int i = 0; i < C; ++i) {
+        const float ex = std::max(0.f, sims[i] - meanR);
+        resBuf[static_cast<std::size_t>(i)] = ex;
+        if (ex > maxEx) maxEx = ex;
+    }
+    const float invE = 1.f / maxEx;
+    for (int i = 0; i < C; ++i) {
+        const float v = resBuf[static_cast<std::size_t>(i)];
+        if (v > 1e-5f) {
+            const float u = v * invE;
+            resBuf[static_cast<std::size_t>(i)] = u * std::sqrt(u);
+        } else {
+            resBuf[static_cast<std::size_t>(i)] = 0.f;
+        }
+    }
+
+    evalCoarseField(resBuf, outCoarse);
+
+    if (captureTop10) {
+        const int nTop = std::min(10, C);
+        int topIdx[10]{};
+        float topVal[10];
+        for (int r = 0; r < nTop; ++r) topVal[r] = -9.f;
+        for (int i = 0; i < C; ++i) {
+            const float v = sims[i];
+            if (v > topVal[nTop - 1]) {
+                int pos = nTop - 1;
+                while (pos > 0 && v > topVal[pos - 1]) {
+                    topVal[pos] = topVal[pos - 1];
+                    topIdx[pos] = topIdx[pos - 1];
+                    --pos;
+                }
+                topVal[pos] = v;
+                topIdx[pos] = i;
+            }
+        }
+        m_top10.assign(topIdx, topIdx + nTop);
     }
 }
 
 void XenobraneFlightItem::rebuildCanopyGrid() {
     if (!m_pack) return;
-    evalAdaptiveField(m_pack->canopyH, std::max(8.5f, float(m_fmriSharpness)), m_curZCan);
+    ensureKernel(float(m_fmriSharpness));
+    evalCoarseField(m_pack->canopyH, m_coarseCan);
     float mx = 1e-6f;
-    for (float v : m_curZCan) mx = std::max(mx, v);
+    for (float v : m_coarseCan) mx = std::max(mx, v);
     const float inv = 1.f / (mx + 1e-8f);
-    for (float &v : m_curZCan) v *= inv;
+    for (float &v : m_coarseCan) v *= inv;
+    upsampleBicubic(m_coarseCan, kCoarseLon, kCoarseLat, m_curZCan, kNLon, kNLat);
     m_canopyDirty = false;
 }
 
@@ -486,6 +880,17 @@ float XenobraneFlightItem::sampleGrid(const std::vector<float> &grid, float lonN
            ty * ((1.f - tx) * grid[i00 + kNLon] + tx * grid[i00 + kNLon + 1]);
 }
 
+float XenobraneFlightItem::sampleCoarseGrid(const std::vector<float> &grid, float lonN, float latN) const {
+    if (static_cast<int>(grid.size()) < kCoarseGrid) return 0.f;
+    const float fx = clampf(((lonN + 1.f) * 0.5f) * float(kCoarseLon - 1), 0.f, float(kCoarseLon) - 1.0001f);
+    const float fy = clampf(((latN + 1.f) * 0.5f) * float(kCoarseLat - 1), 0.f, float(kCoarseLat) - 1.0001f);
+    const int x0 = int(fx), y0 = int(fy);
+    const float tx = fx - float(x0), ty = fy - float(y0);
+    const int i00 = y0 * kCoarseLon + x0;
+    return (1.f - ty) * ((1.f - tx) * grid[i00] + tx * grid[i00 + 1]) +
+           ty * ((1.f - tx) * grid[i00 + kCoarseLon] + tx * grid[i00 + kCoarseLon + 1]);
+}
+
 void XenobraneFlightItem::computeAttractorFromZ(const float *z64, float out3[3]) const {
     if (!m_pack) {
         out3[0] = 1.f; out3[1] = 0.f; out3[2] = 0.f;
@@ -493,16 +898,19 @@ void XenobraneFlightItem::computeAttractorFromZ(const float *z64, float out3[3])
     }
     const auto &pk = *m_pack;
     const int C = pk.numConcepts;
+    const int nScan = m_attrLandmarks.empty() ? C : static_cast<int>(m_attrLandmarks.size());
+    const int nTop = std::min(12, nScan);
     int topIdx[12]{};
     float topVal[12];
-    for (int m = 0; m < 12; ++m) topVal[m] = -9.f;
+    for (int m = 0; m < nTop; ++m) topVal[m] = -9.f;
 
-    for (int i = 0; i < C; ++i) {
-        const float *u = pk.uXeno.data() + i * 64;
+    for (int j = 0; j < nScan; ++j) {
+        const int i = m_attrLandmarks.empty() ? j : m_attrLandmarks[static_cast<std::size_t>(j)];
+        const float *u = pk.uXeno.data() + static_cast<std::size_t>(i) * 64;
         float dot = 0.f;
         for (int k = 0; k < 64; ++k) dot += u[k] * z64[k];
-        if (dot > topVal[11]) {
-            int pos = 11;
+        if (dot > topVal[nTop - 1]) {
+            int pos = nTop - 1;
             while (pos > 0 && dot > topVal[pos - 1]) {
                 topVal[pos] = topVal[pos - 1];
                 topIdx[pos] = topIdx[pos - 1];
@@ -514,12 +922,12 @@ void XenobraneFlightItem::computeAttractorFromZ(const float *z64, float out3[3])
     }
 
     float sx = 0.f, sy = 0.f, sz = 0.f;
-    for (int m = 0; m < 12; ++m) {
-        const float w = std::exp((topVal[m] - topVal[0]) * 9.f);
+    for (int m = 0; m < nTop; ++m) {
+        const float w = std::exp((topVal[m] - topVal[0]) * 10.f);
         const int id = topIdx[m];
-        sx += w * pk.cU3[id * 3 + 0];
-        sy += w * pk.cU3[id * 3 + 1];
-        sz += w * pk.cU3[id * 3 + 2];
+        sx += w * pk.cU3[static_cast<std::size_t>(id) * 3 + 0];
+        sy += w * pk.cU3[static_cast<std::size_t>(id) * 3 + 1];
+        sz += w * pk.cU3[static_cast<std::size_t>(id) * 3 + 2];
     }
     const float inv = 1.f / std::max(1e-8f, std::sqrt(sx * sx + sy * sy + sz * sz));
     out3[0] = sx * inv;
@@ -527,49 +935,77 @@ void XenobraneFlightItem::computeAttractorFromZ(const float *z64, float out3[3])
     out3[2] = sz * inv;
 }
 
-void XenobraneFlightItem::ingestLiveTap(const std::vector<float> &taps4xH, int hiddenDim,
-                                        int tokenId, const QString &tokText, int pos,
-                                        bool inThinking, bool isPrefill) {
-    if (!m_pack || hiddenDim != m_pack->hiddenDim ||
-        static_cast<int>(taps4xH.size()) < 4 * hiddenDim) {
+void XenobraneFlightItem::ingestLiveTap(const std::vector<float> &tapsNxH, int numTapsIn,
+                                        int hiddenDim, int tokenId, const QString &tokText,
+                                        int pos, bool inThinking, bool isPrefill) {
+    if (!m_pack || hiddenDim != m_pack->hiddenDim || numTapsIn < 1 ||
+        static_cast<int>(tapsNxH.size()) < numTapsIn * hiddenDim) {
         return;
     }
 
     // Start a fresh thought-flight automatically when a new generation resets sequence pos
     if (pos <= m_lastIngestedPos && m_steps.size() > 1) {
+        clearPeakDecodeState();
         m_steps.clear();
         m_playT = 0.0;
     }
     m_lastIngestedPos = pos;
 
     const auto &pk = *m_pack;
+    const int T = pk.numTaps;
     const int H = pk.hiddenDim;
     const float beta = float(m_emaBeta);
 
     FlightStep step;
+    step.seq = m_nextStepSeq++;
     step.tokenId = tokenId;
     step.tokText = tokText.isEmpty() ? QString("#%1").arg(tokenId) : tokText;
     step.pos = pos;
     step.inThinking = inThinking;
     step.isPrefill = isPrefill;
+    step.rawZ.resize(static_cast<std::size_t>(T));
+    step.emaZ.resize(static_cast<std::size_t>(T));
+    step.pos3.resize(static_cast<std::size_t>(T));
+    step.rawH16.resize(static_cast<std::size_t>(T));
 
-    // Project all 4 depth taps (D0..D3) through closed-form Plato's Key W_PK[d]:
+    // Project all T depth taps through closed-form Plato's Key W_PK[d]:
     //   z_raw = unit( (unit(h) - mu_x[d]) @ W_pk[d] + mu_t[d] )
     std::vector<float> hUnit(static_cast<std::size_t>(H));
-    for (int d = 0; d < 4; ++d) {
-        const float *h = taps4xH.data() + d * H;
+    for (int d = 0; d < T; ++d) {
+        int srcD = d;
+        if (numTapsIn != T) {
+            // Exact quartile alignment when e.g. an 8-tap server [4,9,14,19,24,29,34,39] feeds a 4-tap [9,19,29,39] pack
+            if (T == 4 && (numTapsIn % 4) == 0) {
+                srcD = std::clamp(((d + 1) * numTapsIn) / 4 - 1, 0, numTapsIn - 1);
+            } else {
+                srcD = std::clamp((T == 1) ? (numTapsIn - 1)
+                                           : int(std::round(double(d) * double(numTapsIn - 1) / double(T - 1))),
+                                  0, numTapsIn - 1);
+            }
+        }
+        const float *h = tapsNxH.data() + static_cast<std::size_t>(srcD) * H;
         double n2 = 0.0;
-        for (int i = 0; i < H; ++i) n2 += double(h[i]) * double(h[i]);
+        for (int i = 0; i < H; ++i) {
+            const float hv = std::isfinite(h[i]) ? h[i] : 0.f;
+            hUnit[static_cast<std::size_t>(i)] = hv;
+            n2 += double(hv) * double(hv);
+        }
         const float invN = 1.f / std::max(1e-8f, float(std::sqrt(n2)));
-        const float *muX = pk.muX.data() + d * H;
-        for (int i = 0; i < H; ++i) hUnit[i] = h[i] * invN - muX[i];
+        auto &h16 = step.rawH16[static_cast<std::size_t>(d)];
+        h16.resize(static_cast<std::size_t>(H));
+        const float *muX = pk.muX.data() + static_cast<std::size_t>(d) * H;
+        for (int i = 0; i < H; ++i) {
+            const float hu = hUnit[static_cast<std::size_t>(i)] * invN;
+            h16[static_cast<std::size_t>(i)] = f32ToF16Bits(hu);
+            hUnit[static_cast<std::size_t>(i)] = hu - muX[i];
+        }
 
         const float *wPk = pk.wPk.data() + static_cast<std::size_t>(d) * H * 64;
-        const float *muT = pk.muT.data() + d * 64;
+        const float *muT = pk.muT.data() + static_cast<std::size_t>(d) * 64;
         float z[64];
         for (int k = 0; k < 64; ++k) z[k] = muT[k];
         for (int i = 0; i < H; ++i) {
-            const float x = hUnit[i];
+            const float x = hUnit[static_cast<std::size_t>(i)];
             const float *wRow = wPk + static_cast<std::size_t>(i) * 64;
             for (int k = 0; k < 64; ++k) z[k] += x * wRow[k];
         }
@@ -578,7 +1014,7 @@ void XenobraneFlightItem::ingestLiveTap(const std::vector<float> &taps4xH, int h
         const float invZ = 1.f / std::max(1e-8f, std::sqrt(zSq));
         for (int k = 0; k < 64; ++k) step.rawZ[d][k] = z[k] * invZ;
 
-        if (m_steps.empty() || beta < 0.01f) {
+        if (m_steps.empty() || beta < 0.01f || static_cast<int>(m_steps.back().emaZ.size()) != T) {
             step.emaZ[d] = step.rawZ[d];
         } else {
             const auto &prev = m_steps.back().emaZ[d];
@@ -596,23 +1032,42 @@ void XenobraneFlightItem::ingestLiveTap(const std::vector<float> &taps4xH, int h
 
     m_steps.push_back(std::move(step));
     if (static_cast<int>(m_steps.size()) > kMaxSteps) {
-        m_steps.erase(m_steps.begin());
+        m_steps.pop_front();
         m_playT = std::max(0.0, m_playT - 1.0);
+    }
+
+    // Coalesce expensive 10K-concept kernel sync + 120-item QML token ribbon rebuilds during 70+ tok/s streaming!
+    // When reviewing an earlier token (!m_liveFollow), NEVER re-rasterize the 3D terrain on background token arrivals.
+    const bool firstStep = (m_steps.size() == 1);
+    if (firstStep || !m_lastTokenListTimer.isValid() || m_lastTokenListTimer.elapsed() >= 220) {
+        m_tokenListDirty = false;
+        rebuildTokenList();
+    } else {
+        m_tokenListDirty = true;
     }
 
     if (m_liveFollow && !m_playingFlight) {
         m_playT = double(m_steps.size() - 1);
+        if (firstStep || !m_lastFrameSyncTimer.isValid() || m_lastFrameSyncTimer.elapsed() >= 65) {
+            m_liveFrameDirty = false;
+            syncFrame(true);
+            update();
+        } else {
+            m_liveFrameDirty = true;
+        }
+    } else if (firstStep) {
+        syncFrame(true);
+        update();
     }
-    rebuildTokenList();
-    syncFrame(true);
-    update();
 }
 
 void XenobraneFlightItem::rebuildAllEma() {
     if (!m_pack || m_steps.empty()) return;
+    const int T = m_pack->numTaps;
     const float beta = float(m_emaBeta);
     for (std::size_t t = 0; t < m_steps.size(); ++t) {
-        for (int d = 0; d < 4; ++d) {
+        if (static_cast<int>(m_steps[t].rawZ.size()) != T) continue;
+        for (int d = 0; d < T; ++d) {
             if (t == 0 || beta < 0.01f) {
                 m_steps[t].emaZ[d] = m_steps[t].rawZ[d];
             } else {
@@ -639,89 +1094,254 @@ void XenobraneFlightItem::rebuildTokenList() {
     for (int i = start; i < n; ++i) {
         QVariantMap m;
         m["idx"] = i;
-        m["tok"] = cleanTokChip(m_steps[i].tokText);
-        m["thinking"] = m_steps[i].inThinking;
-        m["prefill"] = m_steps[i].isPrefill;
+        m["tok"] = cleanTokChip(m_steps[static_cast<std::size_t>(i)].tokText);
+        m["thinking"] = m_steps[static_cast<std::size_t>(i)].inThinking;
+        m["prefill"] = m_steps[static_cast<std::size_t>(i)].isPrefill;
         list.push_back(m);
     }
     m_flightTokens = list;
+    m_lastTokenListTimer.restart();
+    emit flightTokensChanged();
+}
+
+void XenobraneFlightItem::refreshSearchResults() {
+    m_searchResults.clear();
+    const QString q = m_searchQuery.trimmed().toLower();
+    if (!m_pack || q.size() < 2) {
+        if (m_pinnedConceptId >= 0) {
+            m_pinnedConceptId = -1;
+            emit viewChanged();
+        }
+        emit searchChanged();
+        update();
+        return;
+    }
+
+    const auto &pk = *m_pack;
+    const int C = pk.numConcepts;
+    std::vector<int> prefixHits;
+    std::vector<int> nameHits;
+    std::vector<int> domainHits;
+    prefixHits.reserve(16);
+    nameHits.reserve(16);
+    domainHits.reserve(16);
+
+    for (int i = 0; i < C; ++i) {
+        const QString nm = pk.concepts[i].name.toLower();
+        const QString fn = pk.concepts[i].fullName.toLower();
+        if (nm.startsWith(q) || fn.startsWith(q)) {
+            if (prefixHits.size() < 16) prefixHits.push_back(i);
+        } else if (nm.contains(q) || fn.contains(q)) {
+            if (nameHits.size() < 16) nameHits.push_back(i);
+        } else if (domainHits.size() < 16 && pk.concepts[i].domain.toLower().contains(q)) {
+            domainHits.push_back(i);
+        }
+        if (prefixHits.size() >= 16) break;
+    }
+
+    std::vector<int> merged;
+    merged.reserve(16);
+    auto appendFrom = [&](const std::vector<int> &src) {
+        for (int id : src) {
+            if (merged.size() >= 16) break;
+            merged.push_back(id);
+        }
+    };
+    appendFrom(prefixHits);
+    appendFrom(nameHits);
+    appendFrom(domainHits);
+
+    const bool hasLive = !m_steps.empty();
+    for (int id : merged) {
+        const auto &c = pk.concepts[id];
+        QString colHex = "#38bdf8";
+        if (c.domainIdx >= 0 && std::size_t(c.domainIdx) < pk.domains.size()) {
+            colHex = pk.domains[static_cast<std::size_t>(c.domainIdx)].color.name();
+        }
+        QVariantMap item;
+        item["id"] = id;
+        item["name"] = c.name;
+        item["fullName"] = c.fullName;
+        item["domain"] = shortDomainName(c.domain);
+        item["color"] = colHex;
+        item["cos"] = hasLive ? double(m_rawSims[static_cast<std::size_t>(id)]) : 0.0;
+        m_searchResults.push_back(item);
+    }
+
+    const int nextPin = merged.empty() ? -1 : merged[0];
+    if (m_pinnedConceptId != nextPin) {
+        m_pinnedConceptId = nextPin;
+        emit viewChanged();
+    }
+    emit searchChanged();
+    update();
 }
 
 void XenobraneFlightItem::syncFrame(bool forceUi) {
     if (!m_pack) return;
     const auto &pk = *m_pack;
-    const int C = pk.numConcepts;
+    const int nL = pk.numTaps;
+    const double maxD = double(std::max(0, nL - 1));
+    const double clampedD = std::clamp(m_depthT, 0.0, maxD);
+    const int dRnd = std::clamp(int(std::round(clampedD)), 0, std::max(0, nL - 1));
+    const QString curLayerLbl = (dRnd < pk.tapLabels.size()) ? pk.tapLabels[dRnd] : QString("D%1").arg(dRnd);
+    const float rawGap = float(m_stackGap);
+    const float effGap = (m_fullStack && nL > 8) ? (rawGap * (8.f / float(nL))) : rawGap;
 
+    ensureKernel(float(m_fmriSharpness));
     if (m_canopyDirty) rebuildCanopyGrid();
 
+    m_activeGhosts.clear();
+
+    // Helper: choose which layers to show in Full Stack (all layers for <=12, or nearest +/-4 + strided overview up to 12)
+    auto shouldDrawFullLayer = [&](int li) -> bool {
+        const float diff = std::abs(float(li) - float(clampedD));
+        if (diff < 0.22f) return false;
+        if (nL <= 12) return true;
+        if (diff <= 4.1f) return true;
+        const int stride = std::max(2, nL / 6);
+        return (li == 0 || li == nL - 1 || (li % stride) == 0);
+    };
+
     if (m_steps.empty()) {
-        // Ambient idle state: gently showcase the frozen 6-family continent topography!
+        // Ambient idle state: showcase the frozen continent topography + full-model cortical stack preview
         for (int g = 0; g < kNGrid; ++g) {
-            m_curZAct[g] = m_curZCan[g] * 0.42f;
+            m_curZAct[g] = m_curZCan[g] * 0.46f;
         }
+        if (nL > 1) {
+            std::vector<float> idleCoarse(kCoarseGrid);
+            for (int g = 0; g < kCoarseGrid; ++g) idleCoarse[g] = m_coarseCan[g] * 0.52f;
+            if (m_fullStack) {
+                for (int li = 0; li < nL; ++li) {
+                    if (!shouldDrawFullLayer(li)) continue;
+                    const float diff = float(li) - float(clampedD);
+                    const bool isUp = diff > 0.f;
+                    const float fade = std::max(0.24f, 0.62f - std::abs(diff) * 0.055f);
+                    GhostLayer gl;
+                    gl.layerIdx = li;
+                    gl.yOff = diff * effGap;
+                    gl.hScale = kGhostHScale;
+                    gl.r = isUp ? 56 : 250;
+                    gl.g = isUp ? 189 : 115;
+                    gl.b = isUp ? 248 : 130;
+                    gl.alpha = int(fade * 255.f);
+                    gl.label = pk.tapLabels[li];
+                    gl.coarse = idleCoarse;
+                    m_activeGhosts.push_back(std::move(gl));
+                }
+            } else if (m_showAdjGhosts) {
+                if (clampedD > 0.05) {
+                    const double lDn = std::max(0.0, clampedD - 1.0);
+                    const float fadeDn = float(std::min(1.0, clampedD)) * 0.46f;
+                    GhostLayer gl;
+                    gl.layerIdx = std::clamp(int(std::round(lDn)), 0, nL - 1);
+                    gl.yOff = -rawGap;
+                    gl.hScale = kGhostHScale;
+                    gl.r = 250; gl.g = 118; gl.b = 112;
+                    gl.alpha = int(fadeDn * 255.f);
+                    gl.label = pk.tapLabels[gl.layerIdx];
+                    gl.coarse = idleCoarse;
+                    m_activeGhosts.push_back(std::move(gl));
+                }
+                if (clampedD < maxD - 0.05) {
+                    const double lUp = std::min(maxD, clampedD + 1.0);
+                    const float fadeUp = float(std::min(1.0, maxD - clampedD)) * 0.50f;
+                    GhostLayer gl;
+                    gl.layerIdx = std::clamp(int(std::round(lUp)), 0, nL - 1);
+                    gl.yOff = +rawGap;
+                    gl.hScale = kGhostHScale;
+                    gl.r = 56; gl.g = 189; gl.b = 248;
+                    gl.alpha = int(fadeUp * 255.f);
+                    gl.label = pk.tapLabels[gl.layerIdx];
+                    gl.coarse = idleCoarse;
+                    m_activeGhosts.push_back(std::move(gl));
+                }
+            }
+        }
+
         m_top10.clear();
         m_topConcepts.clear();
-        m_hudTitle = QString("Xenobrane Activation Flight · %1 · Ready for live NemoChonk-95B tokens")
-                         .arg(pk.isLiveFit ? "Live Plato's Key" : "Bootstrap");
-        m_stepLabel = QString("Idle · D%1 (Block %2)")
-                          .arg(int(std::round(m_depthT)))
-                          .arg(pk.tapBlocks[std::clamp(int(std::round(m_depthT)), 0, 3)]);
-        m_terrainDirty = true;
+        m_hudTitle = QString("Xenobrane Cortical Stack · %1 · %2 (%3/%4) · Hover brane to inspect %5 concepts")
+                         .arg(pk.isLiveFit ? "Live Plato's Key" : "Bootstrap")
+                         .arg(curLayerLbl)
+                         .arg(dRnd + 1)
+                         .arg(nL)
+                         .arg(pk.numConcepts);
+        m_stepLabel = QString("Idle · %1 (%2/%3)").arg(curLayerLbl).arg(dRnd + 1).arg(nL);
+        m_fbDirty = true;
         if (forceUi) emit flightChanged();
         return;
     }
 
     const int nT = static_cast<int>(m_steps.size());
     const double clampedT = std::clamp(m_playT, 0.0, double(nT - 1));
-    const double clampedD = std::clamp(m_depthT, 0.0, 3.0);
-
     const int t0 = std::clamp(int(std::floor(clampedT)), 0, nT - 1);
     const int t1 = std::min(nT - 1, t0 + 1);
     const float ut = float(clampedT - double(t0));
 
-    const int d0 = std::clamp(int(std::floor(clampedD)), 0, 3);
-    const int d1 = std::min(3, d0 + 1);
+    const int d0 = std::clamp(int(std::floor(clampedD)), 0, std::max(0, nL - 1));
+    const int d1 = std::min(std::max(0, nL - 1), d0 + 1);
     const float ud = float(clampedD - double(d0));
 
-    // Bilinear spherical interpolation in 64-D Xenobrane space
+    // 1. Active scrubbed layer L(d) -> coarse 64x32 + bicubic 120x60 solid 3D brane + Top-10
     float curZ[64];
-    float sq = 0.f;
-    for (int k = 0; k < 64; ++k) {
-        const float v0 = m_steps[t0].emaZ[d0][k] * (1.f - ut) + m_steps[t1].emaZ[d0][k] * ut;
-        const float v1 = m_steps[t0].emaZ[d1][k] * (1.f - ut) + m_steps[t1].emaZ[d1][k] * ut;
-        const float v = v0 * (1.f - ud) + v1 * ud;
-        curZ[k] = v;
-        sq += v * v;
-    }
-    const float inv = 1.f / std::max(1e-8f, std::sqrt(sq));
-    for (int k = 0; k < 64; ++k) curZ[k] *= inv;
+    sampleZ64(clampedT, clampedD, curZ);
+    evalZ64ToCoarse(curZ, m_coarseAct, true);
+    upsampleBicubic(m_coarseAct, kCoarseLon, kCoarseLat, m_curZAct, kNLon, kNLat);
 
-    // Exact cosine resonance across all 1,000 Xenobrane concepts!
-    float meanR = 0.f;
-    for (int i = 0; i < C; ++i) {
-        const float *u = pk.uXeno.data() + i * 64;
-        float dot = 0.f;
-        for (int k = 0; k < 64; ++k) dot += u[k] * curZ[k];
-        m_rawSims[i] = dot;
-        meanR += dot;
+    // 2. Adjacent moving Higher (L+1) & Lower (L-1) Ghost Branes — OR Full Exploded Cortical Stack!
+    if (nL > 1) {
+        float ghostZ[64];
+        if (m_fullStack) {
+            for (int li = 0; li < nL; ++li) {
+                if (!shouldDrawFullLayer(li)) continue;
+                const float diff = float(li) - float(clampedD);
+                GhostLayer gl;
+                gl.layerIdx = li;
+                gl.yOff = diff * effGap;
+                gl.hScale = kGhostHScale;
+                const bool isUp = diff > 0.f;
+                const float fade = std::max(0.24f, 0.70f - std::abs(diff) * 0.06f);
+                gl.r = isUp ? 56 : 251;
+                gl.g = isUp ? 189 : 113;
+                gl.b = isUp ? 248 : 133;
+                gl.alpha = int(fade * 255.f);
+                gl.label = pk.tapLabels[li];
+                sampleZ64(clampedT, double(li), ghostZ);
+                evalZ64ToCoarse(ghostZ, gl.coarse, false);
+                m_activeGhosts.push_back(std::move(gl));
+            }
+        } else if (m_showAdjGhosts) {
+            if (clampedD > 0.05) {
+                const double lDn = std::max(0.0, clampedD - 1.0);
+                const float fadeDn = float(std::min(1.0, clampedD)) * 0.62f;
+                GhostLayer gl;
+                gl.layerIdx = std::clamp(int(std::round(lDn)), 0, nL - 1);
+                gl.yOff = -rawGap;
+                gl.hScale = kGhostHScale;
+                gl.r = 250; gl.g = 122; gl.b = 107;
+                gl.alpha = int(fadeDn * 255.f);
+                gl.label = pk.tapLabels[gl.layerIdx];
+                sampleZ64(clampedT, lDn, ghostZ);
+                evalZ64ToCoarse(ghostZ, gl.coarse, false);
+                m_activeGhosts.push_back(std::move(gl));
+            }
+            if (clampedD < maxD - 0.05) {
+                const double lUp = std::min(maxD, clampedD + 1.0);
+                const float fadeUp = float(std::min(1.0, maxD - clampedD)) * 0.66f;
+                GhostLayer gl;
+                gl.layerIdx = std::clamp(int(std::round(lUp)), 0, nL - 1);
+                gl.yOff = +rawGap;
+                gl.hScale = kGhostHScale;
+                gl.r = 56; gl.g = 189; gl.b = 248;
+                gl.alpha = int(fadeUp * 255.f);
+                gl.label = pk.tapLabels[gl.layerIdx];
+                sampleZ64(clampedT, lUp, ghostZ);
+                evalZ64ToCoarse(ghostZ, gl.coarse, false);
+                m_activeGhosts.push_back(std::move(gl));
+            }
+        }
     }
-    meanR /= float(C);
-
-    float maxEx = 0.08f;
-    for (int i = 0; i < C; ++i) {
-        const float ex = std::max(0.f, m_rawSims[i] - meanR);
-        m_curRes[i] = ex;
-        if (ex > maxEx) maxEx = ex;
-    }
-    for (int i = 0; i < C; ++i) {
-        m_curRes[i] = std::pow(m_curRes[i] / maxEx, 1.35f);
-    }
-
-    evalAdaptiveField(m_curRes, float(m_fmriSharpness), m_curZAct);
-    float mxA = 0.25f;
-    for (float v : m_curZAct) mxA = std::max(mxA, v);
-    const float invA = 1.f / mxA;
-    for (float &v : m_curZAct) v = std::min(1.08f, v * invA);
 
     // Bilinear beacon position
     float bx = 0.f, by = 0.f, bz = 0.f;
@@ -735,39 +1355,43 @@ void XenobraneFlightItem::syncFrame(bool forceUi) {
     m_curBeaconU3 = {bx * bInv, by * bInv, bz * bInv};
 
     // Top-10 Live Neuralese Mind Reader
-    std::vector<int> order(static_cast<std::size_t>(C));
-    std::iota(order.begin(), order.end(), 0);
-    std::partial_sort(order.begin(), order.begin() + std::min(10, C), order.end(),
-                      [&](int a, int b) { return m_rawSims[a] > m_rawSims[b]; });
-    m_top10.assign(order.begin(), order.begin() + std::min(10, C));
-
     QVariantList topList;
-    const float denom = std::max(0.25f, m_rawSims[m_top10[0]]);
-    for (int rank = 0; rank < static_cast<int>(m_top10.size()); ++rank) {
-        const int id = m_top10[rank];
-        const float v = m_rawSims[id];
-        QVariantMap m;
-        m["rank"] = rank + 1;
-        m["name"] = pk.concepts[id].name;
-        m["domain"] = pk.concepts[id].domain;
-        m["cos"] = double(v);
-        m["pct"] = double(clampf(v / denom, 0.04f, 1.0f));
-        m["color"] = rank < 3 ? "#e85d75" : (rank < 6 ? "#e4b267" : "#b86b7a");
-        topList.push_back(m);
+    if (!m_top10.empty()) {
+        const float denom = std::max(0.25f, m_rawSims[m_top10[0]]);
+        for (int rank = 0; rank < static_cast<int>(m_top10.size()); ++rank) {
+            const int id = m_top10[rank];
+            const float v = m_rawSims[id];
+            const auto &c = pk.concepts[id];
+            QString barCol = (rank < 3 ? "#e85d75" : (rank < 6 ? "#e4b267" : "#b86b7a"));
+            if (c.domainIdx >= 0 && std::size_t(c.domainIdx) < pk.domains.size()) {
+                barCol = pk.domains[static_cast<std::size_t>(c.domainIdx)].color.name();
+            }
+            QVariantMap m;
+            m["id"] = id;
+            m["rank"] = rank + 1;
+            m["name"] = c.name;
+            m["domain"] = shortDomainName(c.domain);
+            m["cos"] = double(v);
+            m["pct"] = double(clampf(v / denom, 0.04f, 1.0f));
+            m["color"] = barCol;
+            topList.push_back(m);
+        }
     }
     m_topConcepts = topList;
 
-    const int dRnd = std::clamp(int(std::round(clampedD)), 0, 3);
     const QString tokClean = cleanTokChip(m_steps[t0].tokText);
     const QString phaseTag = m_steps[t0].isPrefill ? "PREFILL" : (m_steps[t0].inThinking ? "THINK" : "ANS");
-    m_stepLabel = QString("Tok %1/%2 \"%3\" · D%4 (L%5) · %6")
-                      .arg(t0 + 1).arg(nT).arg(tokClean).arg(dRnd).arg(pk.tapBlocks[dRnd]).arg(phaseTag);
-    m_hudTitle = QString("[D%1·L%2 %3] \"%4\" → Peak: %5 (cos=%6)")
-                     .arg(dRnd).arg(pk.tapBlocks[dRnd]).arg(phaseTag).arg(tokClean)
-                     .arg(pk.concepts[m_top10[0]].name)
-                     .arg(m_rawSims[m_top10[0]], 0, 'f', 2);
+    m_stepLabel = QString("Tok %1/%2 \"%3\" · %4 · %5")
+                      .arg(t0 + 1).arg(nT).arg(tokClean).arg(curLayerLbl).arg(phaseTag);
+    if (!m_top10.empty()) {
+        m_hudTitle = QString("[%1 %2] \"%3\" → Peak: %4 (cos=%5)")
+                         .arg(curLayerLbl, phaseTag, tokClean, pk.concepts[m_top10[0]].name)
+                         .arg(m_rawSims[m_top10[0]], 0, 'f', 2);
+    }
 
-    m_terrainDirty = true;
+    m_fbDirty = true;
+    m_liveFrameDirty = false;
+    m_lastFrameSyncTimer.restart();
     if (forceUi) emit flightChanged();
 }
 
@@ -776,15 +1400,16 @@ void XenobraneFlightItem::setWrapGlobe(bool v) {
     if (std::abs(m_wrapTarget - tgt) < 0.01) return;
     m_wrapTarget = tgt;
     if (v) {
-        m_pitch = 0.28;
-        m_zoom = 1.28;
+        m_pitch = 0.25;
+        m_zoom = 1.18;
         m_autoSpin = true;
     } else {
-        m_yaw = -0.22;
-        m_pitch = 0.76;
-        m_zoom = 1.06;
+        m_yaw = -0.20;
+        m_pitch = m_fullStack ? 0.28 : 0.44;
+        m_zoom = m_fullStack ? (numTaps() >= 6 ? 0.82 : 0.92) : 0.98;
         m_autoSpin = false;
     }
+    m_fbDirty = true;
     emit viewChanged();
     update();
 }
@@ -792,22 +1417,38 @@ void XenobraneFlightItem::setWrapGlobe(bool v) {
 void XenobraneFlightItem::toggleWrapGlobe() { setWrapGlobe(!wrapGlobe()); }
 
 void XenobraneFlightItem::setCameraPreset(const QString &preset) {
-    if (preset == "iso") {
-        m_yaw = -0.22; m_pitch = 0.76; m_zoom = 1.06;
+    if (preset == "side_stack") {
+        m_yaw = -0.20;
+        m_pitch = 0.28;
+        m_zoom = (m_fullStack && numTaps() >= 6) ? 0.82 : 0.94;
+    } else if (preset == "panoramic" || preset == "iso") {
+        m_yaw = -0.22; m_pitch = 0.72; m_zoom = 1.02;
     } else if (preset == "top") {
-        m_yaw = 0.0; m_pitch = 1.50; m_zoom = 1.08;
+        m_yaw = 0.0; m_pitch = 1.48; m_zoom = 1.04;
     } else {
-        m_yaw = 0.0; m_pitch = 0.16; m_zoom = 1.14;
+        m_yaw = 0.0; m_pitch = 0.16; m_zoom = 1.10;
     }
+    m_fbDirty = true;
     update();
 }
 
 void XenobraneFlightItem::setDepthT(double v) {
-    v = std::clamp(v, 0.0, 3.0);
-    if (std::abs(m_depthT - v) < 1e-4) return;
+    const double maxD = double(std::max(0, numTaps() - 1));
+    v = std::clamp(v, 0.0, maxD);
+    const bool stoppedMotion = m_sweepingLayers || m_playingOrbit;
+    if (stoppedMotion) {
+        m_sweepingLayers = false;
+        m_playingOrbit = false;
+    }
+    if (std::abs(m_depthT - v) < 1e-4 && !stoppedMotion) return;
     m_depthT = v;
     syncFrame(true);
     update();
+}
+
+void XenobraneFlightItem::stepDepth(double delta) {
+    if (numTaps() <= 1) return;
+    setDepthT(m_depthT + delta);
 }
 
 void XenobraneFlightItem::setEmaBeta(double v) {
@@ -841,15 +1482,78 @@ void XenobraneFlightItem::setWireBoldness(double v) {
     v = std::clamp(v, 0.3, 3.5);
     if (std::abs(m_wireBoldness - v) < 1e-4) return;
     m_wireBoldness = v;
+    m_fbDirty = true;
     emit viewChanged();
     update();
 }
 
-void XenobraneFlightItem::setShowRibbon(bool v) { if (m_showRibbon != v) { m_showRibbon = v; emit viewChanged(); update(); } }
-void XenobraneFlightItem::setShowOrbit(bool v) { if (m_showOrbit != v) { m_showOrbit = v; emit viewChanged(); update(); } }
-void XenobraneFlightItem::setShowWire(bool v) { if (m_showWire != v) { m_showWire = v; emit viewChanged(); update(); } }
-void XenobraneFlightItem::setAutoSpin(bool v) { if (m_autoSpin != v) { m_autoSpin = v; emit viewChanged(); update(); } }
-void XenobraneFlightItem::setLoopPlayback(bool v) { if (m_loopPlayback != v) { m_loopPlayback = v; emit viewChanged(); } }
+void XenobraneFlightItem::setShowAdjGhosts(bool v) {
+    if (m_showAdjGhosts == v) return;
+    m_showAdjGhosts = v;
+    syncFrame(false);
+    emit viewChanged();
+    update();
+}
+
+void XenobraneFlightItem::setFullStack(bool v) {
+    if (m_fullStack == v) return;
+    m_fullStack = v;
+    if (m_fullStack) {
+        // Fan out dramatically like the Cortical Stack reference view so all wireframes are legible
+        if (m_stackGap < 0.44) {
+            m_stackGap = 0.48;
+        }
+        if (!wrapGlobe()) {
+            if (m_pitch > 0.40 || m_pitch < 0.14) m_pitch = 0.28;
+            if (std::abs(m_yaw) < 0.05) m_yaw = -0.20;
+            const double idealZoom = (numTaps() >= 6) ? 0.82 : 0.92;
+            if (m_zoom > idealZoom + 0.04) m_zoom = idealZoom;
+        }
+    }
+    syncFrame(false);
+    emit viewChanged();
+    update();
+}
+
+void XenobraneFlightItem::setStackGap(double v) {
+    v = std::clamp(v, 0.08, 0.72);
+    if (std::abs(m_stackGap - v) < 1e-4) return;
+    m_stackGap = v;
+    syncFrame(false);
+    emit viewChanged();
+    update();
+}
+
+void XenobraneFlightItem::setShowRibbon(bool v) {
+    if (m_showRibbon != v) { m_showRibbon = v; emit viewChanged(); update(); }
+}
+void XenobraneFlightItem::setShowOrbit(bool v) {
+    if (m_showOrbit != v) { m_showOrbit = v; emit viewChanged(); update(); }
+}
+void XenobraneFlightItem::setShowWire(bool v) {
+    if (m_showWire != v) { m_showWire = v; m_fbDirty = true; emit viewChanged(); update(); }
+}
+void XenobraneFlightItem::setShowDomainLabels(bool v) {
+    if (m_showDomainLabels != v) { m_showDomainLabels = v; emit viewChanged(); update(); }
+}
+void XenobraneFlightItem::setShowPeakLabels(bool v) {
+    if (m_showPeakLabels != v) { m_showPeakLabels = v; emit viewChanged(); update(); }
+}
+void XenobraneFlightItem::setAutoSpin(bool v) {
+    if (m_autoSpin != v) { m_autoSpin = v; emit viewChanged(); update(); }
+}
+void XenobraneFlightItem::setLoopPlayback(bool v) {
+    if (m_loopPlayback != v) { m_loopPlayback = v; emit viewChanged(); }
+}
+
+void XenobraneFlightItem::setHoveredConceptId(int conceptId) {
+    const int C = conceptCount();
+    const int next = (conceptId >= 0 && conceptId < C) ? conceptId : -1;
+    if (m_sidebarHoverId == next) return;
+    m_sidebarHoverId = next;
+    emit hoverChanged();
+    update();
+}
 
 void XenobraneFlightItem::setLiveFollow(bool v) {
     if (m_liveFollow == v) return;
@@ -874,11 +1578,38 @@ void XenobraneFlightItem::setPlayT(double v) {
     update();
 }
 
+void XenobraneFlightItem::setSearchQuery(const QString &query) {
+    if (m_searchQuery == query) return;
+    m_searchQuery = query;
+    refreshSearchResults();
+}
+
+void XenobraneFlightItem::setPinnedConceptId(int conceptId) {
+    const int C = conceptCount();
+    const int next = (conceptId >= 0 && conceptId < C) ? conceptId : -1;
+    if (m_pinnedConceptId == next) return;
+    m_pinnedConceptId = next;
+    emit viewChanged();
+    update();
+}
+
+void XenobraneFlightItem::clearSearch() {
+    m_searchQuery.clear();
+    m_searchResults.clear();
+    if (m_pinnedConceptId != -1) {
+        m_pinnedConceptId = -1;
+        emit viewChanged();
+    }
+    emit searchChanged();
+    update();
+}
+
 void XenobraneFlightItem::togglePlayFlight() {
     if (m_steps.size() < 2) return;
     m_playingFlight = !m_playingFlight;
     if (m_playingFlight) {
         m_playingOrbit = false;
+        m_sweepingLayers = false;
         m_liveFollow = false;
         if (m_playT >= double(m_steps.size()) - 1.05) m_playT = 0.0;
     }
@@ -887,11 +1618,22 @@ void XenobraneFlightItem::togglePlayFlight() {
 }
 
 void XenobraneFlightItem::togglePlayOrbit() {
-    if (m_steps.empty()) return;
+    if (m_steps.empty() || numTaps() < 2) return;
     m_playingOrbit = !m_playingOrbit;
     if (m_playingOrbit) {
         m_playingFlight = false;
-        if (m_depthT >= 2.95) m_depthT = 0.0;
+        m_sweepingLayers = false;
+        if (m_depthT >= double(numTaps() - 1) - 0.05) m_depthT = 0.0;
+    }
+    emit flightChanged();
+    update();
+}
+
+void XenobraneFlightItem::toggleSweepLayers() {
+    if (numTaps() < 2) return;
+    m_sweepingLayers = !m_sweepingLayers;
+    if (m_sweepingLayers) {
+        m_playingOrbit = false;
     }
     emit flightChanged();
     update();
@@ -907,12 +1649,16 @@ void XenobraneFlightItem::jumpToToken(int idx) {
 }
 
 void XenobraneFlightItem::clearFlight() {
+    clearPeakDecodeState();
+    m_liveFrameDirty = false;
+    m_tokenListDirty = false;
     m_steps.clear();
     m_lastIngestedPos = -1;
     m_playingFlight = false;
     m_playingOrbit = false;
     m_playT = 0.0;
     m_flightTokens.clear();
+    emit flightTokensChanged();
     syncFrame(true);
     update();
 }
@@ -921,8 +1667,23 @@ void XenobraneFlightItem::tickAnimation() {
     if (!isVisible()) return;
     constexpr double dt = 0.016;
     m_animSec += dt;
-    bool needUpdate = !m_steps.empty();  // beacon pulse when flight active
+    bool needUpdate = false;
     bool dirtyFrame = false;
+
+    const double maxD = double(std::max(0, numTaps() - 1));
+
+    // Coalesce background token ribbon updates (~4.5 Hz during streaming)
+    if (m_tokenListDirty && (!m_lastTokenListTimer.isValid() || m_lastTokenListTimer.elapsed() >= 220)) {
+        m_tokenListDirty = false;
+        rebuildTokenList();
+    }
+
+    // Coalesce live-follow 3D brane updates (~15 Hz during streaming; skipped entirely when reviewing earlier tokens!)
+    if (m_liveFrameDirty && m_liveFollow && !m_playingFlight &&
+        (!m_lastFrameSyncTimer.isValid() || m_lastFrameSyncTimer.elapsed() >= 65)) {
+        m_liveFrameDirty = false;
+        dirtyFrame = true;
+    }
 
     if (m_playingFlight && m_steps.size() > 1) {
         m_playT += dt * 2.4 * m_flightSpeed;
@@ -935,14 +1696,25 @@ void XenobraneFlightItem::tickAnimation() {
         }
         dirtyFrame = true;
     }
-    if (m_playingOrbit && !m_steps.empty()) {
+    if (m_playingOrbit && !m_steps.empty() && maxD > 0.0) {
         m_depthT += dt * 1.1 * m_flightSpeed;
-        if (m_depthT >= 3.0) {
+        if (m_depthT >= maxD) {
             if (m_loopPlayback) m_depthT = 0.0;
             else {
-                m_depthT = 3.0;
+                m_depthT = maxD;
                 m_playingOrbit = false;
             }
+        }
+        dirtyFrame = true;
+    }
+    if (m_sweepingLayers && maxD > 0.0) {
+        m_depthT += dt * 1.15 * m_flightSpeed * m_sweepDir;
+        if (m_depthT >= maxD) {
+            m_depthT = maxD;
+            m_sweepDir = -1.0;
+        } else if (m_depthT <= 0.0) {
+            m_depthT = 0.0;
+            m_sweepDir = 1.0;
         }
         dirtyFrame = true;
     }
@@ -952,20 +1724,32 @@ void XenobraneFlightItem::tickAnimation() {
     }
     if (std::abs(m_wrapAmt - m_wrapTarget) > 0.001) {
         const double s = m_wrapTarget > m_wrapAmt ? 1.0 : -1.0;
-        m_wrapAmt = std::clamp(m_wrapAmt + s * dt * 2.4, 0.0, 1.0);
+        m_wrapAmt = std::clamp(m_wrapAmt + s * dt * 2.6, 0.0, 1.0);
+        m_fbDirty = true;
         needUpdate = true;
     }
     if (m_autoSpin && !m_dragging) {
-        m_yaw += dt * 0.26;
+        m_yaw += dt * 0.24;
+        m_fbDirty = true;
         needUpdate = true;
+    }
+    if (!needUpdate) {
+        const bool hasPulse = (m_pinnedConceptId >= 0 || m_hoverSurfaceValid || m_sidebarHoverId >= 0 ||
+                               (m_showRibbon && !m_steps.empty()));
+        // Keep pulsing rings smooth at ~30 FPS (or ~20 FPS while generating) without saturating CPU!
+        if (hasPulse) {
+            const int tickPhase = int(std::round(m_animSec / dt));
+            const int stride = m_generationBusy ? 3 : 2;
+            if ((tickPhase % stride) == 0) needUpdate = true;
+        }
     }
     if (needUpdate) update();
 }
 
-void XenobraneFlightItem::mapWorldPos(float lonN, float latN, float h, float lift, float wAmt,
-                                      float &wx, float &wy, float &wz) const {
+void XenobraneFlightItem::mapWorldPos(float lonN, float latN, float h, float yOff, float hScale,
+                                      float wAmt, float &wx, float &wy, float &wz) const {
     const float fx = lonN * kSX;
-    const float fy = kYBase + lift + h * kHScale;
+    const float fy = kYBase + yOff + h * hScale;
     const float fz = latN * kSZ;
     if (wAmt < 1e-4f) {
         wx = fx; wy = fy; wz = fz;
@@ -974,7 +1758,7 @@ void XenobraneFlightItem::mapWorldPos(float lonN, float latN, float h, float lif
     const float lon = lonN * kPi;
     const float lat = latN * kLatScale;
     const float cl = std::cos(lat);
-    const float rad = 0.72f + h * 0.56f + lift * 0.50f;
+    const float rad = std::max(0.16f, 0.72f + yOff * 0.42f + h * (hScale * 0.62f));
     const float sx = rad * cl * std::cos(lon);
     const float sy = rad * std::sin(lat);
     const float sz = rad * cl * std::sin(lon);
@@ -1002,36 +1786,43 @@ bool XenobraneFlightItem::projectPt(float rx, float ry, float rz, float W, float
     if (rz > 4.9f) return false;
     const float persp = 5.4f / (5.4f - rz);
     const float sc = std::min(W, H) * 0.305f * float(m_zoom) * persp;
-    const float cyOff = 0.54f + (0.50f - 0.54f) * wAmt;
+    const float cyOff = 0.53f + (0.50f - 0.53f) * wAmt;
     sx = W * 0.5f + rx * sc;
     sy = H * cyOff - ry * sc;
-    zDepth = rz;  // Larger rz = closer to viewer!
+    zDepth = rz;  // Larger rz = closer to viewer
     return true;
 }
 
 void XenobraneFlightItem::rasterizeTerrain(int W, int H, float wEase) {
-    // Deep-space radial gradient backdrop
+    // Blit cached deep-space radial gradient backdrop (recomputed only on resize)
     auto *bits = reinterpret_cast<std::uint32_t *>(m_fb.bits());
-    const float cx = W * 0.5f, cy = H * 0.44f;
-    const float invR = 1.f / std::max(1.f, std::min(W, H) * 0.72f);
-    for (int y = 0; y < H; ++y) {
-        std::uint32_t *row = bits + y * W;
-        const float dy = (y - cy) * invR;
-        for (int x = 0; x < W; ++x) {
-            const float dx = (x - cx) * invR;
-            const float d = std::min(1.f, std::sqrt(dx * dx + dy * dy));
-            const int r = int(32.f + (12.f - 32.f) * d);
-            const int g = int(11.f + (5.f - 11.f) * d);
-            const int b = int(16.f + (7.f - 16.f) * d);
-            row[x] = 0xFF000000u | (std::uint32_t(r) << 16) | (std::uint32_t(g) << 8) | std::uint32_t(b);
+    const std::size_t nPix = static_cast<std::size_t>(W) * static_cast<std::size_t>(H);
+    if (m_backdrop.size() != nPix) {
+        m_backdrop.resize(nPix);
+        const float cx = W * 0.5f, cy = H * 0.44f;
+        const float invR = 1.f / std::max(1.f, std::min(W, H) * 0.72f);
+        for (int y = 0; y < H; ++y) {
+            std::uint32_t *row = m_backdrop.data() + static_cast<std::size_t>(y) * W;
+            const float dy = (y - cy) * invR;
+            for (int x = 0; x < W; ++x) {
+                const float dx = (x - cx) * invR;
+                const float d = std::min(1.f, std::sqrt(dx * dx + dy * dy));
+                const int r = int(32.f + (12.f - 32.f) * d);
+                const int g = int(11.f + (5.f - 11.f) * d);
+                const int b = int(16.f + (7.f - 16.f) * d);
+                row[x] = 0xFF000000u | (std::uint32_t(r) << 16) | (std::uint32_t(g) << 8) | std::uint32_t(b);
+            }
         }
     }
+    std::memcpy(bits, m_backdrop.data(), nPix * sizeof(std::uint32_t));
     std::fill(m_zbuf.begin(), m_zbuf.end(), -1e9f);
+    std::fill(m_pickValid.begin(), m_pickValid.end(), std::uint8_t(0));
     if (!m_pack) return;
 
     struct Vtx {
         float sx, sy, rz;
         float r, g, b, h;
+        float lonN, latN;
         bool ok;
     };
     std::vector<Vtx> verts(kNGrid);
@@ -1040,6 +1831,7 @@ void XenobraneFlightItem::rasterizeTerrain(int W, int H, float wEase) {
     const float dy = 2.f / float(kNLat - 1);
     const float cyaw = std::cos(float(m_yaw)), syaw = std::sin(float(m_yaw));
     const float cpitch = std::cos(float(m_pitch)), spitch = std::sin(float(m_pitch));
+    constexpr float kSphH = kActiveHScale * 0.62f;
 
     for (int j = 0; j < kNLat; ++j) {
         const float latN = -1.f + 2.f * float(j) / float(kNLat - 1);
@@ -1055,11 +1847,10 @@ void XenobraneFlightItem::rasterizeTerrain(int W, int H, float wEase) {
             const float dLon = (m_curZAct[j * kNLon + ip] - m_curZAct[j * kNLon + im]) / (float(ip - im) * dx);
             const float dLat = (m_curZAct[jp * kNLon + i] - m_curZAct[jm * kNLon + i]) / (float(jp - jm) * dy);
 
-            // Flat & Spherical blended position + analytical surface normal
             float wx, wy, wz;
-            mapWorldPos(lonN, latN, zb, 0.f, wEase, wx, wy, wz);
+            mapWorldPos(lonN, latN, zb, 0.f, kActiveHScale, wEase, wx, wy, wz);
 
-            const float nFx = -(dLon * kHScale / kSX), nFy = 1.f, nFz = -(dLat * kHScale / kSZ);
+            const float nFx = -(dLon * kActiveHScale / kSX), nFy = 1.f, nFz = -(dLat * kActiveHScale / kSZ);
             const float invNF = 1.f / std::sqrt(nFx * nFx + nFy * nFy + nFz * nFz);
             float nX = nFx * invNF, nY = nFy * invNF, nZ = nFz * invNF;
 
@@ -1069,9 +1860,9 @@ void XenobraneFlightItem::rasterizeTerrain(int W, int H, float wEase) {
                 const float eRx = cl * co, eRy = sl, eRz = cl * so;
                 const float eLonX = -so, eLonZ = co;
                 const float eLatX = -sl * co, eLatY = cl, eLatZ = -sl * so;
-                const float rad = 0.72f + zb * 0.56f;
-                const float kLon = dLon * (0.56f / kPi) / std::max(0.16f, rad * cl);
-                const float kLat = dLat * (0.56f / kLatScale) / rad;
+                const float rad = 0.72f + zb * kSphH;
+                const float kLon = dLon * (kSphH / kPi) / std::max(0.16f, rad * cl);
+                const float kLat = dLat * (kSphH / kLatScale) / rad;
                 float nSx = eRx - kLon * eLonX - kLat * eLatX;
                 float nSy = eRy - kLat * eLatY;
                 float nSz = eRz - kLon * eLonZ - kLat * eLatZ;
@@ -1082,7 +1873,6 @@ void XenobraneFlightItem::rasterizeTerrain(int W, int H, float wEase) {
                 nZ = nZ + (nSz - nZ) * wEase;
             }
 
-            // Rotate position & normal
             const float x1 = wx * cyaw - wz * syaw;
             const float z1 = wx * syaw + wz * cyaw;
             const float ry = wy * cpitch - z1 * spitch;
@@ -1096,6 +1886,8 @@ void XenobraneFlightItem::rasterizeTerrain(int W, int H, float wEase) {
             Vtx &v = verts[g];
             v.ok = projectPt(x1, ry, rz, float(W), float(H), wEase, v.sx, v.sy, v.rz);
             v.h = zb;
+            v.lonN = lonN;
+            v.latN = latN;
             shadeVertex(zb, nx1, nry, nrz, v.r, v.g, v.b);
         }
     }
@@ -1116,24 +1908,40 @@ void XenobraneFlightItem::rasterizeTerrain(int W, int H, float wEase) {
         if (std::abs(area) < 1e-4f) return;
         const float invArea = 1.f / area;
 
+        const float dw0dx = (b.sy - c.sy) * invArea;
+        const float dw0dy = (c.sx - b.sx) * invArea;
+        const float dw1dx = (c.sy - a.sy) * invArea;
+        const float dw1dy = (a.sx - c.sx) * invArea;
+
+        const float px0 = float(x0) + 0.5f;
+        const float py0 = float(y0) + 0.5f;
+        float w0Row = ((b.sx - px0) * (c.sy - py0) - (b.sy - py0) * (c.sx - px0)) * invArea;
+        float w1Row = ((c.sx - px0) * (a.sy - py0) - (c.sy - py0) * (a.sx - px0)) * invArea;
+
         for (int y = y0; y <= y1; ++y) {
-            const float py = float(y) + 0.5f;
-            std::uint32_t *row = bits + y * W;
-            float *zrow = m_zbuf.data() + y * W;
-            for (int x = x0; x <= x1; ++x) {
-                const float px = float(x) + 0.5f;
-                const float w0 = ((b.sx - px) * (c.sy - py) - (b.sy - py) * (c.sx - px)) * invArea;
-                if (w0 < -1e-4f) continue;
-                const float w1 = ((c.sx - px) * (a.sy - py) - (c.sy - py) * (a.sx - px)) * invArea;
-                if (w1 < -1e-4f) continue;
+            const std::size_t rowOff = static_cast<std::size_t>(y) * static_cast<std::size_t>(W);
+            std::uint32_t *row = bits + rowOff;
+            float *zrow = m_zbuf.data() + rowOff;
+            float *plonRow = m_pickLon.data() + rowOff;
+            float *platRow = m_pickLat.data() + rowOff;
+            std::uint8_t *pvalRow = m_pickValid.data() + rowOff;
+            float w0 = w0Row;
+            float w1 = w1Row;
+            for (int x = x0; x <= x1; ++x, w0 += dw0dx, w1 += dw1dx) {
+                if (w0 < -1e-4f || w1 < -1e-4f) continue;
                 const float w2 = 1.f - w0 - w1;
                 if (w2 < -1e-4f) continue;
 
                 const float z = w0 * a.rz + w1 * b.rz + w2 * c.rz;
                 if (z <= zrow[x]) continue;
                 zrow[x] = z;
+                plonRow[x] = w0 * a.lonN + w1 * b.lonN + w2 * c.lonN;
+                platRow[x] = w0 * a.latN + w1 * b.latN + w2 * c.latN;
+                pvalRow[x] = 1;
+
                 const float ph = w0 * a.h + w1 * b.h + w2 * c.h;
-                const float frac = ph * 10.f + 0.5f - std::floor(ph * 10.f + 0.5f);
+                const float sPh = ph * 10.f + 0.5f;
+                const float frac = sPh - float(int(sPh));
                 const float cl = 1.f - smoothstepf(0.f, 0.055f, std::abs(frac - 0.5f));
                 const float dark = 1.f - 0.26f * cl;
                 const int cr = int(clampf((w0 * a.r + w1 * b.r + w2 * c.r) * dark, 0.f, 1.f) * 255.f);
@@ -1141,6 +1949,8 @@ void XenobraneFlightItem::rasterizeTerrain(int W, int H, float wEase) {
                 const int cb = int(clampf((w0 * a.b + w1 * b.b + w2 * c.b) * dark, 0.f, 1.f) * 255.f);
                 row[x] = 0xFF000000u | (std::uint32_t(cr) << 16) | (std::uint32_t(cg) << 8) | std::uint32_t(cb);
             }
+            w0Row += dw0dy;
+            w1Row += dw1dy;
         }
     };
 
@@ -1156,81 +1966,1093 @@ void XenobraneFlightItem::rasterizeTerrain(int W, int H, float wEase) {
     }
 }
 
-void XenobraneFlightItem::rasterizeWireframe(int W, int H, float wEase) {
-    if (!m_pack || !m_showWire) return;
+void XenobraneFlightItem::rasterizeWireMesh(const std::vector<float> &coarseGrid, float yOff,
+                                            float hScale, int cr, int cg, int cb, int baseAlpha,
+                                            float widthScale, bool xRayWhenOccluded, float zBias,
+                                            int W, int H, float wEase) {
+    if (!m_pack || static_cast<int>(coarseGrid.size()) < kCoarseGrid || baseAlpha <= 2) return;
     auto *bits = reinterpret_cast<std::uint32_t *>(m_fb.bits());
-    const int alpha = std::clamp(int((0.18 + 0.19 * m_wireBoldness) * 255.0), 30, 215);
-    const int thick = m_wireBoldness >= 2.0 ? 1 : 0;
+    const float boldFactor = float(std::clamp(0.45 + 0.45 * m_wireBoldness * double(widthScale), 0.25, 2.2));
+    const int alpha = std::clamp(int(float(baseAlpha) * boldFactor), 14, 225);
+    const bool thick = (m_wireBoldness * double(widthScale)) >= 1.85;
+    const int xRayAlpha = xRayWhenOccluded
+                              ? std::clamp(int(float(alpha) * (0.12f + 0.28f * wEase)), 0, 110)
+                              : 0;
 
-    auto drawSeg = [&](float lon0, float lat0, float h0, float lon1, float lat1, float h1) {
-        float wx0, wy0, wz0, rx0, ry0, rz0, sx0, sy0, zd0;
-        float wx1, wy1, wz1, rx1, ry1, rz1, sx1, sy1, zd1;
-        // Elevated cyan Xenobrane continent canopy wireframe
-        const float lift0 = 0.14f, lift1 = 0.14f;
-        mapWorldPos(lon0, lat0, h0 * 0.52f, lift0, wEase, wx0, wy0, wz0);
-        mapWorldPos(lon1, lat1, h1 * 0.52f, lift1, wEase, wx1, wy1, wz1);
-        rotWorld(wx0, wy0, wz0, rx0, ry0, rz0);
-        rotWorld(wx1, wy1, wz1, rx1, ry1, rz1);
-        if (!projectPt(rx0, ry0, rz0, float(W), float(H), wEase, sx0, sy0, zd0) ||
-            !projectPt(rx1, ry1, rz1, float(W), float(H), wEase, sx1, sy1, zd1)) {
-            return;
+    struct WVtx {
+        float sx, sy, zd;
+        bool ok;
+    };
+    std::array<WVtx, kWLon * kWLat> wv{};
+
+    for (int jw = 0; jw < kWLat; ++jw) {
+        const int j = int(std::round(double(jw) * (kCoarseLat - 1) / (kWLat - 1)));
+        const float latN = -1.f + 2.f * float(j) / float(kCoarseLat - 1);
+        for (int iw = 0; iw < kWLon; ++iw) {
+            const int i = int(std::round(double(iw) * (kCoarseLon - 1) / (kWLon - 1)));
+            const float lonN = -1.f + 2.f * float(i) / float(kCoarseLon - 1);
+            const float h = coarseGrid[static_cast<std::size_t>(j * kCoarseLon + i)];
+            float wx, wy, wz, rx, ry, rz;
+            mapWorldPos(lonN, latN, h, yOff, hScale, wEase, wx, wy, wz);
+            rotWorld(wx, wy, wz, rx, ry, rz);
+            WVtx &v = wv[static_cast<std::size_t>(jw * kWLon + iw)];
+            v.ok = projectPt(rx, ry, rz, float(W), float(H), wEase, v.sx, v.sy, v.zd);
         }
-        const float dx = sx1 - sx0, dy = sy1 - sy0;
+    }
+
+    auto drawEdge = [&](const WVtx &v0, const WVtx &v1) {
+        if (!v0.ok || !v1.ok) return;
+        const float dx = v1.sx - v0.sx;
+        const float dy = v1.sy - v0.sy;
         const int steps = std::max(1, int(std::ceil(std::max(std::abs(dx), std::abs(dy)))));
         if (steps > W + H) return;
         const float inv = 1.f / float(steps);
         for (int s = 0; s <= steps; ++s) {
             const float t = float(s) * inv;
-            const int x = int(sx0 + dx * t + 0.5f);
-            const int y = int(sy0 + dy * t + 0.5f);
-            const float z = zd0 + (zd1 - zd0) * t + 0.03f;
+            const int x = int(v0.sx + dx * t + 0.5f);
+            const int y = int(v0.sy + dy * t + 0.5f);
             if (x < 0 || x >= W || y < 0 || y >= H) continue;
-            if (z >= m_zbuf[y * W + x]) {
-                blendPixel(&bits[y * W + x], 232, 184, 130, alpha);
+            const float z = v0.zd + (v1.zd - v0.zd) * t + zBias;
+            const int idx = y * W + x;
+            if (z >= m_zbuf[static_cast<std::size_t>(idx)]) {
+                blendPixel(&bits[idx], cr, cg, cb, alpha);
                 if (thick && x + 1 < W) {
-                    blendPixel(&bits[y * W + x + 1], 232, 184, 130, alpha / 2);
+                    blendPixel(&bits[idx + 1], cr, cg, cb, alpha / 2);
                 }
+            } else if (xRayAlpha > 4 && (wEase < 0.08f || z > -0.05f)) {
+                blendPixel(&bits[idx], cr, cg, cb, xRayAlpha);
             }
         }
     };
 
-    constexpr int kWLon = 37;
-    constexpr int kWLat = 19;
     for (int jw = 0; jw < kWLat; ++jw) {
-        const int j = int(std::round(double(jw) * (kNLat - 1) / (kWLat - 1)));
-        const float latN = -1.f + 2.f * float(j) / float(kNLat - 1);
+        const int row = jw * kWLon;
         for (int iw = 0; iw < kWLon - 1; ++iw) {
-            const int i0 = int(std::round(double(iw) * (kNLon - 1) / (kWLon - 1)));
-            const int i1 = int(std::round(double(iw + 1) * (kNLon - 1) / (kWLon - 1)));
-            drawSeg(-1.f + 2.f * float(i0) / float(kNLon - 1), latN, m_curZCan[j * kNLon + i0],
-                    -1.f + 2.f * float(i1) / float(kNLon - 1), latN, m_curZCan[j * kNLon + i1]);
+            drawEdge(wv[static_cast<std::size_t>(row + iw)],
+                     wv[static_cast<std::size_t>(row + iw + 1)]);
         }
     }
     for (int iw = 0; iw < kWLon; ++iw) {
-        const int i = int(std::round(double(iw) * (kNLon - 1) / (kWLon - 1)));
-        const float lonN = -1.f + 2.f * float(i) / float(kNLon - 1);
         for (int jw = 0; jw < kWLat - 1; ++jw) {
-            const int j0 = int(std::round(double(jw) * (kNLat - 1) / (kWLat - 1)));
-            const int j1 = int(std::round(double(jw + 1) * (kNLat - 1) / (kWLat - 1)));
-            drawSeg(lonN, -1.f + 2.f * float(j0) / float(kNLat - 1), m_curZCan[j0 * kNLon + i],
-                    lonN, -1.f + 2.f * float(j1) / float(kNLat - 1), m_curZCan[j1 * kNLon + i]);
+            drawEdge(wv[static_cast<std::size_t>(jw * kWLon + iw)],
+                     wv[static_cast<std::size_t>((jw + 1) * kWLon + iw)]);
         }
     }
 }
 
+void XenobraneFlightItem::clearPeakDecodeState() {
+    ++m_flightGen;
+    m_peakDwellTimer.stop();
+    if (m_peakReply) {
+        QNetworkReply *r = m_peakReply.data();
+        m_peakReply = nullptr;
+        r->disconnect(this);
+        r->abort();
+        r->deleteLater();
+    }
+    m_peakDecodeCache.clear();
+    m_activePeakKey.clear();
+    m_dwellTargetKey.clear();
+    m_inFlightPeakKey.clear();
+    m_pendingPeakStep = -1;
+    m_pendingPeakPrimaryId = -1;
+    m_pendingPeakCluster.clear();
+}
+
+void XenobraneFlightItem::ensureTapPinv(int tapIdx) {
+    if (!m_pack || tapIdx < 0 || tapIdx >= m_pack->numTaps) return;
+    if (static_cast<int>(m_tapPinv.size()) != m_pack->numTaps) {
+        m_tapPinv.assign(static_cast<std::size_t>(m_pack->numTaps), {});
+    }
+    const int H = m_pack->hiddenDim;
+    auto &pinv = m_tapPinv[static_cast<std::size_t>(tapIdx)];
+    if (static_cast<int>(pinv.size()) == 64 * H) return;
+
+    const float *wPk = m_pack->wPk.data() + static_cast<std::size_t>(tapIdx) * H * 64;
+    // Build regularized Gram G = W^T W + lambda I (64 x 64 SPD) in double precision
+    double G[64][64]{};
+    for (int i = 0; i < H; ++i) {
+        const float *row = wPk + static_cast<std::size_t>(i) * 64;
+        for (int a = 0; a < 64; ++a) {
+            const double ra = double(row[a]);
+            for (int b = a; b < 64; ++b) {
+                G[a][b] += ra * double(row[b]);
+            }
+        }
+    }
+    for (int a = 0; a < 64; ++a) {
+        G[a][a] += 1e-3;
+        for (int b = 0; b < a; ++b) G[a][b] = G[b][a];
+    }
+
+    // Gauss-Jordan inversion with partial pivoting -> invG = G^{-1}
+    double invG[64][64]{};
+    for (int a = 0; a < 64; ++a) invG[a][a] = 1.0;
+
+    for (int col = 0; col < 64; ++col) {
+        int piv = col;
+        double bestAbs = std::abs(G[col][col]);
+        for (int r = col + 1; r < 64; ++r) {
+            const double a = std::abs(G[r][col]);
+            if (a > bestAbs) {
+                bestAbs = a;
+                piv = r;
+            }
+        }
+        if (piv != col) {
+            for (int c = 0; c < 64; ++c) {
+                std::swap(G[col][c], G[piv][c]);
+                std::swap(invG[col][c], invG[piv][c]);
+            }
+        }
+        const double invDiag = 1.0 / std::max(1e-12, std::abs(G[col][col])) * (G[col][col] >= 0.0 ? 1.0 : -1.0);
+        for (int c = 0; c < 64; ++c) {
+            G[col][c] *= invDiag;
+            invG[col][c] *= invDiag;
+        }
+        for (int r = 0; r < 64; ++r) {
+            if (r == col) continue;
+            const double f = G[r][col];
+            if (std::abs(f) < 1e-15) continue;
+            for (int c = 0; c < 64; ++c) {
+                G[r][c] -= f * G[col][c];
+                invG[r][c] -= f * invG[col][c];
+            }
+        }
+    }
+
+    // P = invG @ W^T  [64 x H], row-major [k][i]
+    pinv.resize(static_cast<std::size_t>(64 * H));
+    for (int k = 0; k < 64; ++k) {
+        float *dst = pinv.data() + static_cast<std::size_t>(k) * H;
+        for (int i = 0; i < H; ++i) {
+            const float *wRow = wPk + static_cast<std::size_t>(i) * 64;
+            double s = 0.0;
+            for (int j = 0; j < 64; ++j) s += invG[k][j] * double(wRow[j]);
+            dst[i] = float(s);
+        }
+    }
+}
+
+int XenobraneFlightItem::semanticAnchorTap() const {
+    if (!m_pack || m_pack->tapBlocks.empty()) return 0;
+    // Choose the tap closest to block 19 (NemoChonk's mid-layer semantic apex, <= 20)
+    // so late unembedding layers (L24..L39) and sub-peaks land squarely in inject_block=8's semantic basis.
+    int best = 0;
+    int bestDist = 9999;
+    for (int d = 0; d < static_cast<int>(m_pack->tapBlocks.size()); ++d) {
+        const int b = m_pack->tapBlocks[static_cast<std::size_t>(d)];
+        const int dist = (b <= 20) ? std::abs(b - 19) : (1000 + std::abs(b - 19));
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = d;
+        }
+    }
+    return best;
+}
+
+bool XenobraneFlightItem::isHoverSubPeak(int primaryId, const std::vector<LocalSpikeHit> &cluster,
+                                         float localSpikeH) const {
+    if (localSpikeH >= 0.72f) return false;
+    const int nTopCheck = std::min(3, static_cast<int>(m_top10.size()));
+    for (int r = 0; r < nTopCheck; ++r) {
+        if (m_top10[static_cast<std::size_t>(r)] == primaryId) return false;
+        if (cluster.size() > 1 && m_top10[static_cast<std::size_t>(r)] == cluster[1].conceptId) return false;
+    }
+    return true;
+}
+
+QString XenobraneFlightItem::makePeakDecodeKey(int stepIdx, int dIdx, int primaryId, bool isSubPeak) const {
+    const int seq = (stepIdx >= 0 && stepIdx < static_cast<int>(m_steps.size()))
+                        ? m_steps[static_cast<std::size_t>(stepIdx)].seq
+                        : -1;
+    const int emaBucket = int(std::round(m_emaBeta * 20.0));
+    return QString("%1:%2:%3:%4:%5")
+        .arg(seq)
+        .arg(dIdx)
+        .arg(isSubPeak ? primaryId : -1)
+        .arg(isSubPeak ? 1 : 0)
+        .arg(emaBucket);
+}
+
+std::vector<float> XenobraneFlightItem::buildPeakResidualVector(
+    int stepIdx, int dIdx, bool isSubPeak, const std::vector<LocalSpikeHit> &cluster, bool *outBridged) {
+    if (outBridged) *outBridged = false;
+    if (!m_pack || m_steps.empty()) return {};
+    const auto &pk = *m_pack;
+    const int H = pk.hiddenDim;
+    stepIdx = std::clamp(stepIdx, 0, static_cast<int>(m_steps.size()) - 1);
+    dIdx = std::clamp(dIdx, 0, std::max(0, pk.numTaps - 1));
+
+    auto computeTapEma = [&](int tapD) -> std::vector<float> {
+        const float beta = float(m_emaBeta);
+        const int tStart = (beta < 0.01f) ? stepIdx : std::max(0, stepIdx - 24);
+        std::vector<float> hEma(static_cast<std::size_t>(H), 0.f);
+        bool hasEma = false;
+        for (int t = tStart; t <= stepIdx; ++t) {
+            const auto &st = m_steps[static_cast<std::size_t>(t)];
+            if (tapD >= static_cast<int>(st.rawH16.size()) ||
+                static_cast<int>(st.rawH16[static_cast<std::size_t>(tapD)].size()) != H) {
+                continue;
+            }
+            const auto &h16 = st.rawH16[static_cast<std::size_t>(tapD)];
+            if (!hasEma || beta < 0.01f) {
+                for (int i = 0; i < H; ++i) {
+                    hEma[static_cast<std::size_t>(i)] = f16BitsToF32(h16[static_cast<std::size_t>(i)]);
+                }
+                hasEma = true;
+            } else {
+                double sq = 0.0;
+                for (int i = 0; i < H; ++i) {
+                    const float v = beta * hEma[static_cast<std::size_t>(i)] +
+                                    (1.f - beta) * f16BitsToF32(h16[static_cast<std::size_t>(i)]);
+                    hEma[static_cast<std::size_t>(i)] = v;
+                    sq += double(v) * double(v);
+                }
+                const float inv = 1.f / std::max(1e-8f, float(std::sqrt(sq)));
+                for (int i = 0; i < H; ++i) hEma[static_cast<std::size_t>(i)] *= inv;
+            }
+        }
+        return hasEma ? hEma : std::vector<float>{};
+    };
+
+    auto liftZ64ToTap = [&](const float z64[64], int targetTap) -> std::vector<float> {
+        ensureTapPinv(targetTap);
+        if (targetTap >= static_cast<int>(m_tapPinv.size()) ||
+            static_cast<int>(m_tapPinv[static_cast<std::size_t>(targetTap)].size()) != 64 * H) {
+            return {};
+        }
+        const float *muX = pk.muX.data() + static_cast<std::size_t>(targetTap) * H;
+        const float *muT = pk.muT.data() + static_cast<std::size_t>(targetTap) * 64;
+        const float *pinv = m_tapPinv[static_cast<std::size_t>(targetTap)].data();
+        float zc[64];
+        for (int k = 0; k < 64; ++k) zc[k] = z64[k] - muT[k];
+        std::vector<float> hLift(static_cast<std::size_t>(H));
+        for (int i = 0; i < H; ++i) hLift[static_cast<std::size_t>(i)] = muX[i];
+        for (int k = 0; k < 64; ++k) {
+            const float zk = zc[k];
+            const float *pRow = pinv + static_cast<std::size_t>(k) * H;
+            for (int i = 0; i < H; ++i) hLift[static_cast<std::size_t>(i)] += zk * pRow[i];
+        }
+        double liftSq = 0.0;
+        for (int i = 0; i < H; ++i) {
+            liftSq += double(hLift[static_cast<std::size_t>(i)]) * double(hLift[static_cast<std::size_t>(i)]);
+        }
+        const float invL = 1.f / std::max(1e-8f, float(std::sqrt(liftSq)));
+        for (int i = 0; i < H; ++i) hLift[static_cast<std::size_t>(i)] *= invL;
+        return hLift;
+    };
+
+    std::vector<float> hEma = computeTapEma(dIdx);
+    if (static_cast<int>(hEma.size()) != H) return {};
+
+    const int dAnchor = semanticAnchorTap();
+    const int srcBlock = (dIdx < static_cast<int>(pk.tapBlocks.size()))
+                             ? pk.tapBlocks[static_cast<std::size_t>(dIdx)]
+                             : dIdx;
+
+    // Primary peak on early/mid semantic layers (L <= 20): exact full H-dim native residual!
+    if (!isSubPeak || cluster.empty()) {
+        if (srcBlock <= 20 || dIdx == dAnchor) {
+            return hEma;
+        }
+        // Late unembedding layers (L24..L39): bridge through Plato's Key into semantic anchor (L19)
+        // so inject_block=8 decodes the late layer's exact semantic content instead of logit-basis noise!
+        const float *muXSrc = pk.muX.data() + static_cast<std::size_t>(dIdx) * H;
+        const float *wPkSrc = pk.wPk.data() + static_cast<std::size_t>(dIdx) * H * 64;
+        const float *muTSrc = pk.muT.data() + static_cast<std::size_t>(dIdx) * 64;
+        float z64[64];
+        for (int k = 0; k < 64; ++k) z64[k] = muTSrc[k];
+        for (int i = 0; i < H; ++i) {
+            const float x = hEma[static_cast<std::size_t>(i)] - muXSrc[i];
+            const float *wRow = wPkSrc + static_cast<std::size_t>(i) * 64;
+            for (int k = 0; k < 64; ++k) z64[k] += x * wRow[k];
+        }
+        float zSq = 0.f;
+        for (int k = 0; k < 64; ++k) zSq += z64[k] * z64[k];
+        const float invZ = 1.f / std::max(1e-8f, std::sqrt(zSq));
+        for (int k = 0; k < 64; ++k) z64[k] *= invZ;
+
+        std::vector<float> hBridge = liftZ64ToTap(z64, dAnchor);
+        if (static_cast<int>(hBridge.size()) == H) {
+            if (outBridged) *outBridged = true;
+            return hBridge;
+        }
+        return hEma;
+    }
+
+    // Secondary sub-peak: lift hovered local cluster's 64-D Xenobrane direction into semantic anchor (L19) via W_PK^+
+    float zLoc[64]{};
+    float wSum = 0.f;
+    const int nUse = std::min(4, static_cast<int>(cluster.size()));
+    for (int m = 0; m < nUse; ++m) {
+        const int cid = cluster[static_cast<std::size_t>(m)].conceptId;
+        if (cid < 0 || cid >= pk.numConcepts) continue;
+        const float w = std::max(1e-4f, cluster[static_cast<std::size_t>(m)].score);
+        const float *u = pk.uXeno.data() + static_cast<std::size_t>(cid) * 64;
+        for (int k = 0; k < 64; ++k) zLoc[k] += w * u[k];
+        wSum += w;
+    }
+    if (wSum <= 1e-6f) return hEma;
+
+    float zSq = 0.f;
+    for (int k = 0; k < 64; ++k) zSq += zLoc[k] * zLoc[k];
+    const float invZ = 1.f / std::max(1e-8f, std::sqrt(zSq));
+    for (int k = 0; k < 64; ++k) zLoc[k] *= invZ;
+
+    const int liftTap = (srcBlock <= 20) ? dIdx : dAnchor;
+    std::vector<float> hLift = liftZ64ToTap(zLoc, liftTap);
+    if (static_cast<int>(hLift.size()) != H) return hEma;
+
+    std::vector<float> hCtx = (liftTap == dIdx) ? hEma : computeTapEma(liftTap);
+    if (static_cast<int>(hCtx.size()) != H) return hLift;
+
+    // Blend lifted sub-peak residual with semantic-basis live context so distinct mountains decode distinct concepts
+    std::vector<float> out(static_cast<std::size_t>(H));
+    double outSq = 0.0;
+    for (int i = 0; i < H; ++i) {
+        const float v = 0.85f * hLift[static_cast<std::size_t>(i)] + 0.15f * hCtx[static_cast<std::size_t>(i)];
+        out[static_cast<std::size_t>(i)] = v;
+        outSq += double(v) * double(v);
+    }
+    const float invO = 1.f / std::max(1e-8f, float(std::sqrt(outSq)));
+    for (int i = 0; i < H; ++i) out[static_cast<std::size_t>(i)] *= invO;
+    if (outBridged && liftTap != dIdx) *outBridged = true;
+    return out;
+}
+
+void XenobraneFlightItem::schedulePeakDecode(int stepIdx, int dIdx, int primaryId, float localSpikeH,
+                                             const std::vector<LocalSpikeHit> &cluster, bool immediate) {
+    if (!m_pack || !m_selfIeEnabled || m_decodeEndpoint.isEmpty() || m_steps.empty() ||
+        localSpikeH < kSelfIeSpikeThreshold || cluster.empty() ||
+        m_playingFlight || m_playingOrbit || m_sweepingLayers) {
+        m_peakDwellTimer.stop();
+        m_dwellTargetKey.clear();
+        m_activePeakKey.clear();
+        return;
+    }
+
+    const bool isSub = isHoverSubPeak(primaryId, cluster, localSpikeH);
+    const QString key = makePeakDecodeKey(stepIdx, dIdx, primaryId, isSub);
+    m_activePeakKey = key;
+    m_pendingPeakStep = stepIdx;
+    m_pendingPeakDepth = dIdx;
+    m_pendingPeakPrimaryId = primaryId;
+    m_pendingPeakSub = isSub;
+    m_pendingPeakCluster = cluster;
+
+    const auto it = m_peakDecodeCache.constFind(key);
+    if (it != m_peakDecodeCache.constEnd()) {
+        if (!it->conceptText.isEmpty() || it->pending) {
+            m_peakDwellTimer.stop();
+            m_dwellTargetKey.clear();
+            return;
+        }
+        // Previous attempt returned busy/failed -> allow retry on dwell or click
+        if (!immediate && m_dwellTargetKey == key && m_peakDwellTimer.isActive()) {
+            return;
+        }
+    }
+
+    // Do not spam HTTP SelfIE probes while the model is actively generating; auto-fires when generation finishes!
+    if (m_generationBusy) {
+        m_peakDwellTimer.stop();
+        m_dwellTargetKey.clear();
+        return;
+    }
+
+    if (m_inFlightPeakKey == key && m_peakReply) {
+        m_peakDwellTimer.stop();
+        return;
+    }
+
+    if (immediate) {
+        m_peakDwellTimer.stop();
+        m_dwellTargetKey = key;
+        firePeakDecodeNow();
+        return;
+    }
+
+    // Keep countdown intact when hovering within the same peak key (avoid jitter starvation!)
+    if (m_dwellTargetKey != key || !m_peakDwellTimer.isActive()) {
+        m_dwellTargetKey = key;
+        m_peakDwellTimer.start(140);
+    }
+}
+
+void XenobraneFlightItem::firePeakDecodeNow() {
+    if (!m_pack || !m_selfIeEnabled || m_decodeEndpoint.isEmpty() || m_steps.empty() ||
+        m_pendingPeakStep < 0 || m_pendingPeakStep >= static_cast<int>(m_steps.size()) ||
+        m_activePeakKey.isEmpty()) {
+        return;
+    }
+
+    const QString key = m_activePeakKey;
+    const int stepIdx = m_pendingPeakStep;
+    const int dIdx = std::clamp(m_pendingPeakDepth, 0, std::max(0, m_pack->numTaps - 1));
+    const bool isSub = m_pendingPeakSub;
+
+    if (m_inFlightPeakKey == key && m_peakReply) return;
+
+    bool isBridged = false;
+    const std::vector<float> vec = buildPeakResidualVector(stepIdx, dIdx, isSub, m_pendingPeakCluster, &isBridged);
+    if (static_cast<int>(vec.size()) != m_pack->hiddenDim) return;
+
+    // Encode [H] FP32 -> compact IEEE-754 FP16 Base64 (~8 KB)
+    QByteArray rawBytes(static_cast<int>(vec.size() * sizeof(std::uint16_t)), Qt::Uninitialized);
+    auto *dst16 = reinterpret_cast<std::uint16_t *>(rawBytes.data());
+    for (std::size_t i = 0; i < vec.size(); ++i) {
+        dst16[i] = f32ToF16Bits(vec[i]);
+    }
+
+    QJsonObject payload;
+    payload["vec_f16_b64"] = QString::fromLatin1(rawBytes.toBase64());
+    payload["max_tokens"] = 8;
+    if (dIdx < static_cast<int>(m_pack->tapBlocks.size())) {
+        payload["source_block"] = m_pack->tapBlocks[static_cast<std::size_t>(dIdx)];
+    }
+
+    if (m_peakReply) {
+        QNetworkReply *old = m_peakReply.data();
+        m_peakReply = nullptr;
+        old->disconnect(this);
+        old->abort();
+        old->deleteLater();
+    }
+
+    PeakDecodeEntry entry;
+    entry.isSubPeak = isSub;
+    entry.isBridged = isBridged;
+    entry.pending = true;
+    m_peakDecodeCache.insert(key, entry);
+    m_inFlightPeakKey = key;
+
+    QNetworkRequest req{QUrl(m_decodeEndpoint)};
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    req.setTransferTimeout(6000);
+
+    const std::uint64_t reqGen = m_flightGen;
+    QNetworkReply *reply = m_net.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    m_peakReply = reply;
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply, key, isSub, isBridged, reqGen]() {
+        const bool isCurrentReply = (m_peakReply == reply);
+        if (isCurrentReply) {
+            m_peakReply = nullptr;
+            m_inFlightPeakKey.clear();
+        }
+        const QByteArray body = reply->readAll();
+        const auto netErr = reply->error();
+        reply->deleteLater();
+
+        if (reqGen != m_flightGen) {
+            emit hoverChanged();
+            return;
+        }
+
+        PeakDecodeEntry res;
+        res.isSubPeak = isSub;
+        res.isBridged = isBridged;
+        res.pending = false;
+
+        if (netErr == QNetworkReply::NoError && !body.isEmpty()) {
+            const QJsonObject obj = QJsonDocument::fromJson(body).object();
+            if (obj.value("ok").toBool(false)) {
+                res.conceptText = obj.value("concept").toString().trimmed();
+                res.raw = obj.value("raw").toString().trimmed();
+                res.latencyMs = obj.value("prefill_ms").toDouble(0.0) + obj.value("decode_ms").toDouble(0.0);
+                if (res.conceptText.isEmpty()) res.failed = true;
+            } else if (obj.value("busy").toBool(false)) {
+                res.busy = true;
+            } else {
+                res.failed = true;
+            }
+        } else {
+            res.failed = true;
+        }
+
+        m_peakDecodeCache.insert(key, res);
+        if (key == m_activePeakKey) {
+            refreshHoverTextFromPeakCache();
+        }
+        emit hoverChanged();
+        update();
+    });
+
+    emit hoverChanged();
+    update();
+}
+
+void XenobraneFlightItem::refreshHoverTextFromPeakCache() {
+    if (!m_pack || !m_hoverSurfaceValid || m_hoverSpikes.empty() || m_steps.empty()) return;
+    if (m_activePeakKey.isEmpty()) return;
+    const auto it = m_peakDecodeCache.constFind(m_activePeakKey);
+    if (it == m_peakDecodeCache.constEnd() || it->conceptText.isEmpty()) return;
+
+    const auto &pk = *m_pack;
+    const auto &top = m_hoverSpikes[0];
+    const auto &c = pk.concepts[static_cast<std::size_t>(top.conceptId)];
+    const int dIdx = std::clamp(int(std::round(m_depthT)), 0, std::max(0, pk.numTaps - 1));
+    const QString layerLbl = (dIdx < pk.tapLabels.size()) ? pk.tapLabels[dIdx] : QString("D%1").arg(dIdx);
+    const int spikePct = int(std::round(clampf(std::max(m_hoverH, top.height), 0.f, 1.f) * 100.f));
+    m_hoverText = QString("SelfIE: %1  ·  %2  ·  spike %3%  (near: %4)")
+                      .arg(it->conceptText, layerLbl)
+                      .arg(spikePct)
+                      .arg(c.name);
+}
+
+void XenobraneFlightItem::updateSurfaceHover(bool triggerRepaint) {
+    const bool prevValid = m_hoverSurfaceValid;
+    const QString prevText = m_hoverText;
+    const int prevLayerTag = m_hoveredLayerTag;
+
+    m_hoveredLayerTag = -1;
+    if (m_hoverActive && !m_dragging && !m_rightDragging) {
+        for (const auto &lt : m_layerTagHits) {
+            if (lt.rect.adjusted(-3, -2, 3, 2).contains(m_hoverPos)) {
+                m_hoveredLayerTag = lt.layerIdx;
+                break;
+            }
+        }
+    }
+
+    if (m_hoveredLayerTag >= 0) {
+        m_peakDwellTimer.stop();
+        m_dwellTargetKey.clear();
+        m_activePeakKey.clear();
+        m_hoverSurfaceValid = false;
+        m_hoverSpikes.clear();
+        m_hoverConcepts.clear();
+        if (m_pack && m_hoveredLayerTag < m_pack->tapLabels.size()) {
+            m_hoverText = QString("Click to focus layer %1").arg(m_pack->tapLabels[m_hoveredLayerTag]);
+        }
+        setCursor(Qt::PointingHandCursor);
+        if (prevValid != m_hoverSurfaceValid || prevText != m_hoverText || prevLayerTag != m_hoveredLayerTag) {
+            emit hoverChanged();
+            if (triggerRepaint) update();
+        }
+        return;
+    }
+
+    const int W = m_fb.width();
+    const int H = m_fb.height();
+    if (!m_pack || !m_hoverActive || m_dragging || m_rightDragging || W <= 0 || H <= 0 ||
+        static_cast<int>(m_pickValid.size()) != W * H) {
+        m_peakDwellTimer.stop();
+        m_dwellTargetKey.clear();
+        m_activePeakKey.clear();
+        m_hoverSurfaceValid = false;
+        m_hoverSpikes.clear();
+        m_hoverConcepts.clear();
+        m_hoverText.clear();
+        if (m_hoverActive && !m_dragging) setCursor(Qt::ArrowCursor);
+        if (prevValid || !prevText.isEmpty() || prevLayerTag >= 0) {
+            emit hoverChanged();
+            if (triggerRepaint) update();
+        }
+        return;
+    }
+
+    const int mx = std::clamp(int(std::round(m_hoverPos.x())), 0, W - 1);
+    const int my = std::clamp(int(std::round(m_hoverPos.y())), 0, H - 1);
+
+    int hitIdx = -1;
+    if (m_pickValid[static_cast<std::size_t>(my * W + mx)]) {
+        hitIdx = my * W + mx;
+    } else {
+        // Gentle 6px spiral search so hovering the sharp needle tip of a spike snaps cleanly
+        for (int r = 1; r <= 6 && hitIdx < 0; ++r) {
+            for (int dy = -r; dy <= r && hitIdx < 0; ++dy) {
+                for (int dx = -r; dx <= r; ++dx) {
+                    if (std::abs(dx) != r && std::abs(dy) != r) continue;
+                    const int nx = mx + dx, ny = my + dy;
+                    if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+                    const int idx = ny * W + nx;
+                    if (m_pickValid[static_cast<std::size_t>(idx)]) {
+                        hitIdx = idx;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (hitIdx < 0) {
+        m_peakDwellTimer.stop();
+        m_dwellTargetKey.clear();
+        m_activePeakKey.clear();
+        m_hoverSurfaceValid = false;
+        m_hoverSpikes.clear();
+        m_hoverConcepts.clear();
+        m_hoverText.clear();
+        setCursor(Qt::ArrowCursor);
+        if (prevValid || !prevText.isEmpty() || prevLayerTag >= 0) {
+            emit hoverChanged();
+            if (triggerRepaint) update();
+        }
+        return;
+    }
+
+    const auto &pk = *m_pack;
+    const int C = pk.numConcepts;
+    const bool hasLive = !m_steps.empty();
+
+    m_hoverLon = m_pickLon[static_cast<std::size_t>(hitIdx)];
+    m_hoverLat = m_pickLat[static_cast<std::size_t>(hitIdx)];
+    m_hoverH = sampleGrid(m_curZAct, m_hoverLon, m_hoverLat);
+
+    const float lonR = m_hoverLon * kPi;
+    const float latR = m_hoverLat * kLatScale;
+    const float cl = std::cos(latR);
+    const float hx = cl * std::cos(lonR);
+    const float hy = cl * std::sin(lonR);
+    const float hz = std::sin(latR);
+
+    const float rad = float(m_fmriSharpness) * kPi / 180.f;
+    const float kappa = 1.f / std::max(1e-5f, rad * rad);
+    // On an elevated spike, soften spatial falloff slightly so the hottest concept driving that peak wins #1!
+    const float spikeBias = (hasLive && m_hoverH > 0.20f) ? 0.50f : 1.0f;
+    const float effKappa = kappa * spikeBias;
+    const float thetaCut = std::clamp(rad * 1.65f, 0.13f, 0.55f);
+    const float dCut = std::cos(thetaCut);
+
+    constexpr int kLocalMax = 5;
+    LocalSpikeHit best[kLocalMax];
+    int nFound = 0;
+    int closestId = 0;
+    float closestDot = -2.f;
+
+    const float *u3 = pk.cU3.data();
+    for (int i = 0; i < C; ++i) {
+        const float d = hx * u3[i * 3 + 0] + hy * u3[i * 3 + 1] + hz * u3[i * 3 + 2];
+        if (d > closestDot) {
+            closestDot = d;
+            closestId = i;
+        }
+        if (d < dCut) continue;
+
+        const float wGeo = std::exp(effKappa * (d - 1.f));
+        float score = 0.f;
+        float cVal = 0.f;
+        if (hasLive) {
+            cVal = m_rawSims[static_cast<std::size_t>(i)];
+            const float act = m_curRes[static_cast<std::size_t>(i)];
+            // Spike-contribution weighting: peaks lock onto highest-resonance concepts driving the spike; valleys pick nearest neighbors
+            score = wGeo * (act + 0.015f * std::max(0.02f, cVal + 0.30f));
+        } else {
+            cVal = pk.canopyH[static_cast<std::size_t>(i)];
+            score = wGeo * (0.20f + cVal);
+        }
+
+        if (nFound < kLocalMax || score > best[nFound - 1].score) {
+            int pos = std::min(nFound, kLocalMax - 1);
+            if (nFound < kLocalMax) ++nFound;
+            while (pos > 0 && score > best[pos - 1].score) {
+                best[pos] = best[pos - 1];
+                --pos;
+            }
+            best[pos] = LocalSpikeHit{i, cVal, score, sampleGrid(m_curZAct, pk.lon[i], pk.lat[i])};
+        }
+    }
+
+    if (nFound == 0 && C > 0) {
+        const float cVal = hasLive ? m_rawSims[static_cast<std::size_t>(closestId)]
+                                   : pk.canopyH[static_cast<std::size_t>(closestId)];
+        best[0] = LocalSpikeHit{closestId, cVal, 1.f, sampleGrid(m_curZAct, pk.lon[closestId], pk.lat[closestId])};
+        nFound = 1;
+    }
+
+    m_hoverSpikes.assign(best, best + nFound);
+    m_hoverSurfaceValid = !m_hoverSpikes.empty();
+    setCursor(m_hoverSurfaceValid ? Qt::CrossCursor : Qt::ArrowCursor);
+
+    m_hoverConcepts.clear();
+    for (const auto &sh : m_hoverSpikes) {
+        const auto &c = pk.concepts[static_cast<std::size_t>(sh.conceptId)];
+        QString colHex = "#38bdf8";
+        if (c.domainIdx >= 0 && std::size_t(c.domainIdx) < pk.domains.size()) {
+            colHex = pk.domains[static_cast<std::size_t>(c.domainIdx)].color.name();
+        }
+        QVariantMap item;
+        item["id"] = sh.conceptId;
+        item["name"] = c.name;
+        item["fullName"] = c.fullName;
+        item["domain"] = shortDomainName(c.domain);
+        item["color"] = colHex;
+        item["cos"] = double(sh.cosVal);
+        m_hoverConcepts.push_back(item);
+    }
+
+    if (m_hoverSurfaceValid) {
+        const auto &top = m_hoverSpikes[0];
+        const auto &c = pk.concepts[static_cast<std::size_t>(top.conceptId)];
+        const float localPeakH = std::max(m_hoverH, top.height);
+        if (hasLive) {
+            m_hoverText = QString("%1  ·  %2  ·  cos %3%4  ·  spike %5%")
+                              .arg(c.fullName, c.domain, top.cosVal >= 0.f ? "+" : "")
+                              .arg(top.cosVal, 0, 'f', 3)
+                              .arg(int(std::round(clampf(localPeakH, 0.f, 1.f) * 100.f)));
+            const int stepIdx = std::clamp(int(std::round(m_playT)), 0, static_cast<int>(m_steps.size()) - 1);
+            const int dIdx = std::clamp(int(std::round(m_depthT)), 0, std::max(0, pk.numTaps - 1));
+            schedulePeakDecode(stepIdx, dIdx, top.conceptId, localPeakH, m_hoverSpikes, /*immediate=*/false);
+            refreshHoverTextFromPeakCache();
+        } else {
+            m_peakDwellTimer.stop();
+            m_dwellTargetKey.clear();
+            m_activePeakKey.clear();
+            m_hoverText = QString("%1  ·  %2  ·  density %3%")
+                              .arg(c.fullName, c.domain)
+                              .arg(int(std::round(clampf(top.cosVal, 0.f, 1.f) * 100.f)));
+        }
+    } else {
+        m_peakDwellTimer.stop();
+        m_dwellTargetKey.clear();
+        m_activePeakKey.clear();
+        m_hoverText.clear();
+    }
+
+    if (prevValid != m_hoverSurfaceValid || prevText != m_hoverText || prevLayerTag != m_hoveredLayerTag) {
+        emit hoverChanged();
+    }
+    if (triggerRepaint) {
+        update();
+    }
+}
+
+void XenobraneFlightItem::drawFocusInspectorCard(QPainter *painter, int W, int H,
+                                                 const QPointF &anchorPt, int primaryId,
+                                                 const std::vector<LocalSpikeHit> &cluster,
+                                                 float localSpikeH, bool fromCanvas) {
+    if (!m_pack || primaryId < 0 || primaryId >= m_pack->numConcepts) return;
+    const auto &pk = *m_pack;
+    const auto &c0 = pk.concepts[static_cast<std::size_t>(primaryId)];
+    const bool hasLive = !m_steps.empty();
+    const int dIdx = std::clamp(int(std::round(m_depthT)), 0, std::max(0, pk.numTaps - 1));
+    const QString layerLbl = (dIdx < pk.tapLabels.size()) ? pk.tapLabels[dIdx] : QString("D%1").arg(dIdx);
+
+    QColor domCol("#fde047");
+    if (c0.domainIdx >= 0 && std::size_t(c0.domainIdx) < pk.domains.size()) {
+        domCol = pk.domains[static_cast<std::size_t>(c0.domainIdx)].color;
+    }
+
+    // Check Localized Patchscopes / SelfIE state when hovering an active peak (>= 35%) on the live canvas
+    const bool isSelfIePeak =
+        fromCanvas && hasLive && m_selfIeEnabled && !m_decodeEndpoint.isEmpty() &&
+        localSpikeH >= kSelfIeSpikeThreshold && !cluster.empty();
+    const PeakDecodeEntry *selfIe = nullptr;
+    bool selfIePending = false;
+    bool selfIeBusy = false;
+    bool selfIeSubPeak = false;
+    if (isSelfIePeak) {
+        const int stepIdx = std::clamp(int(std::round(m_playT)), 0, static_cast<int>(m_steps.size()) - 1);
+        selfIeSubPeak = isHoverSubPeak(primaryId, cluster, localSpikeH);
+        const QString pKey = makePeakDecodeKey(stepIdx, dIdx, primaryId, selfIeSubPeak);
+        const auto it = m_peakDecodeCache.constFind(pKey);
+        if (it != m_peakDecodeCache.constEnd()) {
+            selfIe = &(*it);
+            selfIePending = it->pending;
+            selfIeBusy = it->busy || (m_generationBusy && it->conceptText.isEmpty());
+        } else if (m_generationBusy) {
+            selfIeBusy = true;
+        } else if (m_peakDwellTimer.isActive() && m_dwellTargetKey == pKey) {
+            selfIePending = true;
+        }
+    }
+
+    QFont titleFont("monospace", 9, QFont::Bold);
+    QFont heroFont("monospace", 10, QFont::Bold);
+    QFont subFont("monospace", 8, QFont::Normal);
+    QFont tinyFont("monospace", 7, QFont::DemiBold);
+    QFontMetrics tfm(titleFont);
+    QFontMetrics hfm(heroFont);
+    QFontMetrics sfm(subFont);
+    QFontMetrics tinyFm(tinyFont);
+
+    const bool hasDecodedConcept = (selfIe && !selfIe->conceptText.isEmpty());
+    if (hasDecodedConcept) {
+        const QColor accentCol = selfIe->isSubPeak ? QColor("#38bdf8") : QColor("#f472b6");
+        const QString eyebrow = selfIe->isSubPeak ? QString("SUB-PEAK · SelfIE") : QString("MODEL PEAK · SelfIE");
+        const QString latTxt = selfIe->latencyMs > 0.5
+                                   ? QString("%1 ms").arg(int(std::round(selfIe->latencyMs)))
+                                   : QString("cached");
+        const QString conceptRaw = selfIe->conceptText.left(68);
+        const QString modeTag = selfIe->isSubPeak
+                                    ? QString("lifted sub-peak")
+                                    : (selfIe->isBridged ? QString("bridged via L19") : QString("full 3072-D"));
+        const QString metaTxt = QString("%1  ·  spike %2%  ·  %3")
+                                    .arg(layerLbl)
+                                    .arg(int(std::round(clampf(localSpikeH, 0.f, 1.f) * 100.f)))
+                                    .arg(modeTag);
+
+        const double maxCardW = 340.0;
+        double cardW = std::max({tinyFm.horizontalAdvance(eyebrow) + tinyFm.horizontalAdvance(latTxt) + 34.0,
+                                 sfm.horizontalAdvance(metaTxt) + 26.0,
+                                 std::min(maxCardW, double(hfm.horizontalAdvance(conceptRaw)) + 26.0)});
+        cardW = std::clamp(cardW, 240.0, maxCardW);
+
+        // Compute wrapped headline height (up to 2 crisp lines)
+        const QRectF textBound =
+            hfm.boundingRect(QRect(0, 0, int(cardW - 22.0), 40), Qt::TextWordWrap | Qt::AlignLeft, conceptRaw);
+        const double heroH = std::clamp(double(textBound.height()) + 2.0, 17.0, 34.0);
+        const int nAtlas = std::min(3, static_cast<int>(cluster.size()));
+        const double cardH = 14.0 + 6.0 + heroH + 16.0 + 10.0 +
+                             (nAtlas > 0 ? (20.0 + nAtlas * 15.0) : 0.0) + 16.0;
+
+        double bx = anchorPt.x() + 18.0;
+        double by = anchorPt.y() - cardH * 0.45;
+        if (bx + cardW > W - 12.0) bx = anchorPt.x() - cardW - 18.0;
+        bx = std::clamp(bx, 12.0, std::max(12.0, double(W) - cardW - 12.0));
+        by = std::clamp(by, 56.0, std::max(56.0, double(H) - cardH - 18.0));
+
+        const QRectF card(bx, by, cardW, cardH);
+        painter->setPen(QPen(accentCol, 1.4));
+        painter->setBrush(QColor(18, 7, 13, 244));
+        painter->drawRoundedRect(card, 6.0, 6.0);
+
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(accentCol);
+        painter->drawRoundedRect(QRectF(bx + 1.0, by + 5.0, 3.0, cardH - 10.0), 1.5, 1.5);
+
+        // Row 0: Eyebrow + decode latency
+        double y = by + 6.0;
+        painter->setFont(tinyFont);
+        painter->setPen(accentCol);
+        painter->drawText(QRectF(bx + 10.0, y, cardW - 72.0, 12.0), Qt::AlignVCenter | Qt::AlignLeft, eyebrow);
+        painter->setPen(QColor("#b895a0"));
+        painter->drawText(QRectF(bx + cardW - 60.0, y, 50.0, 12.0), Qt::AlignVCenter | Qt::AlignRight, latTxt);
+
+        // Row 1: Exact Model-Decoded Concept Headline
+        y += 14.0;
+        painter->setFont(heroFont);
+        painter->setPen(QColor("#fff8f8"));
+        painter->drawText(QRectF(bx + 10.0, y, cardW - 20.0, heroH),
+                          Qt::AlignVCenter | Qt::AlignLeft | Qt::TextWordWrap, conceptRaw);
+
+        // Row 2: Layer · Spike % · Residual mode
+        y += heroH + 3.0;
+        painter->setFont(subFont);
+        painter->setPen(QColor("#c7a6ad"));
+        painter->drawText(QRectF(bx + 10.0, y, cardW - 18.0, 13.0), Qt::AlignVCenter | Qt::AlignLeft, metaTxt);
+
+        // Spike intensity micro-bar
+        y += 15.0;
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor("#2c141b"));
+        painter->drawRoundedRect(QRectF(bx + 10.0, y, cardW - 20.0, 3.0), 1.5, 1.5);
+        painter->setBrush(accentCol);
+        painter->drawRoundedRect(
+            QRectF(bx + 10.0, y, std::max(4.0, (cardW - 20.0) * clampf(localSpikeH, 0.f, 1.f)), 3.0), 1.5, 1.5);
+
+        // Nearby 10K Atlas context section
+        if (nAtlas > 0) {
+            y += 8.0;
+            painter->setPen(QPen(QColor("#381c24"), 1.0));
+            painter->drawLine(QPointF(bx + 10.0, y), QPointF(bx + cardW - 10.0, y));
+            y += 3.0;
+            painter->setFont(tinyFont);
+            painter->setPen(QColor("#9c7880"));
+            painter->drawText(QRectF(bx + 10.0, y, cardW - 20.0, 11.0), Qt::AlignVCenter | Qt::AlignLeft,
+                              "NEARBY 10K ATLAS");
+            y += 12.0;
+            painter->setFont(subFont);
+            for (int k = 0; k < nAtlas; ++k) {
+                const auto &sh = cluster[static_cast<std::size_t>(k)];
+                const auto &ck = pk.concepts[static_cast<std::size_t>(sh.conceptId)];
+                QColor subCol("#d9bcc2");
+                if (ck.domainIdx >= 0 && std::size_t(ck.domainIdx) < pk.domains.size()) {
+                    subCol = pk.domains[static_cast<std::size_t>(ck.domainIdx)].color;
+                }
+                const QString sScore = QString("%1%2").arg(sh.cosVal >= 0.f ? "+" : "").arg(sh.cosVal, 0, 'f', 3);
+                painter->setPen(QColor("#d9bcc2"));
+                const QString rowTxt = QString("%1. %2").arg(k + 1).arg(ck.name);
+                painter->drawText(QRectF(bx + 10.0, y, cardW - 64.0, 14.0), Qt::AlignVCenter | Qt::AlignLeft,
+                                  sfm.elidedText(rowTxt, Qt::ElideRight, int(cardW - 64.0)));
+                painter->setPen(subCol);
+                painter->drawText(QRectF(bx + cardW - 54.0, y, 46.0, 14.0), Qt::AlignVCenter | Qt::AlignRight, sScore);
+                y += 15.0;
+            }
+        }
+
+        painter->setFont(tinyFont);
+        painter->setPen(QColor("#9c7880"));
+        const QString hint = (m_pinnedConceptId == primaryId)
+                                 ? QString::fromUtf8("★ Pinned — click to unpin")
+                                 : QString::fromUtf8("Click peak to pin ★");
+        painter->drawText(QRectF(bx + 10.0, by + cardH - 14.0, cardW - 20.0, 12.0),
+                          Qt::AlignVCenter | Qt::AlignLeft, hint);
+        return;
+    }
+
+    // Standard 0 ms 10K Atlas Card (used on quiet terrain < 35%, sidebar hover, or while SelfIE is decoding/busy)
+    const float primaryVal = hasLive ? m_rawSims[static_cast<std::size_t>(primaryId)]
+                                     : pk.canopyH[static_cast<std::size_t>(primaryId)];
+    const int nSub = fromCanvas ? std::min(3, std::max(0, static_cast<int>(cluster.size()) - 1)) : 0;
+    const bool showSelfIeStrip = isSelfIePeak && (selfIePending || selfIeBusy);
+
+    const QString titleTxt = c0.fullName.left(34);
+    const QString scoreTxt = hasLive
+                                 ? QString("%1%2").arg(primaryVal >= 0.f ? "+" : "").arg(primaryVal, 0, 'f', 3)
+                                 : QString("%1%").arg(int(std::round(clampf(primaryVal, 0.f, 1.f) * 100.f)));
+    const QString metaTxt = QString("%1  ·  %2  ·  spike %3%")
+                                .arg(shortDomainName(c0.domain), layerLbl)
+                                .arg(int(std::round(clampf(localSpikeH, 0.f, 1.f) * 100.f)));
+
+    double cardW = std::max(tfm.horizontalAdvance(titleTxt) + tfm.horizontalAdvance(scoreTxt) + 28.0,
+                            sfm.horizontalAdvance(metaTxt) + 24.0);
+    cardW = std::clamp(cardW, 215.0, 320.0);
+    const double stripH = showSelfIeStrip ? 15.0 : 0.0;
+    const double cardH = stripH + 44.0 + (nSub > 0 ? (10.0 + nSub * 15.0) : 0.0) + (fromCanvas ? 15.0 : 4.0);
+
+    // Position smartly beside cursor/peak without clipping outside viewport
+    double bx = anchorPt.x() + 18.0;
+    double by = anchorPt.y() - cardH * 0.45;
+    if (bx + cardW > W - 12.0) bx = anchorPt.x() - cardW - 18.0;
+    bx = std::clamp(bx, 12.0, std::max(12.0, double(W) - cardW - 12.0));
+    by = std::clamp(by, 56.0, std::max(56.0, double(H) - cardH - 18.0));
+
+    const QRectF card(bx, by, cardW, cardH);
+
+    // Frosted dark glass card + colored domain accent edge
+    painter->setPen(QPen(domCol, 1.3));
+    painter->setBrush(QColor(16, 7, 11, 240));
+    painter->drawRoundedRect(card, 6.0, 6.0);
+
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(domCol);
+    painter->drawRoundedRect(QRectF(bx + 1.0, by + 5.0, 3.0, cardH - 10.0), 1.5, 1.5);
+
+    double y = by + 7.0;
+    if (showSelfIeStrip) {
+        const QColor stCol = selfIeBusy ? QColor("#fbbf24") : QColor("#f472b6");
+        const QString stTxt = selfIeBusy
+                                  ? QString("SELFIE · GPU busy (showing 10K atlas)")
+                                  : (selfIeSubPeak ? QString("SELFIE · decoding sub-peak...")
+                                                   : QString("SELFIE · decoding active peak..."));
+        painter->setFont(tinyFont);
+        painter->setPen(stCol);
+        painter->drawText(QRectF(bx + 10.0, y - 1.0, cardW - 20.0, 12.0), Qt::AlignVCenter | Qt::AlignLeft, stTxt);
+        y += stripH;
+    }
+
+    // Row 1: Primary concept name + live cosine / density score
+    painter->setFont(titleFont);
+    painter->setPen(QColor("#fff7f5"));
+    painter->drawText(QRectF(bx + 10.0, y, cardW - 66.0, 15.0), Qt::AlignVCenter | Qt::AlignLeft,
+                      tfm.elidedText(titleTxt, Qt::ElideRight, int(cardW - 66.0)));
+    painter->setPen(domCol);
+    painter->drawText(QRectF(bx + cardW - 56.0, y, 48.0, 15.0), Qt::AlignVCenter | Qt::AlignRight, scoreTxt);
+
+    // Row 2: Domain · Active Layer · Spike %
+    y += 16.0;
+    painter->setFont(subFont);
+    painter->setPen(QColor("#c7a6ad"));
+    painter->drawText(QRectF(bx + 10.0, y, cardW - 18.0, 14.0), Qt::AlignVCenter | Qt::AlignLeft, metaTxt);
+
+    // Spike intensity micro-bar
+    y += 15.0;
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(QColor("#2c141b"));
+    painter->drawRoundedRect(QRectF(bx + 10.0, y, cardW - 20.0, 3.0), 1.5, 1.5);
+    painter->setBrush(domCol);
+    painter->drawRoundedRect(QRectF(bx + 10.0, y, std::max(4.0, (cardW - 20.0) * clampf(localSpikeH, 0.f, 1.f)), 3.0), 1.5, 1.5);
+
+    // Runner-up concepts sharing this spike
+    if (nSub > 0) {
+        y += 8.0;
+        painter->setPen(QPen(QColor("#381c24"), 1.0));
+        painter->drawLine(QPointF(bx + 10.0, y), QPointF(bx + cardW - 10.0, y));
+        y += 4.0;
+        painter->setFont(subFont);
+        for (int k = 1; k <= nSub; ++k) {
+            const auto &sh = cluster[static_cast<std::size_t>(k)];
+            const auto &ck = pk.concepts[static_cast<std::size_t>(sh.conceptId)];
+            QColor subCol("#d9bcc2");
+            if (ck.domainIdx >= 0 && std::size_t(ck.domainIdx) < pk.domains.size()) {
+                subCol = pk.domains[static_cast<std::size_t>(ck.domainIdx)].color;
+            }
+            const QString sScore = hasLive
+                                       ? QString("%1%2").arg(sh.cosVal >= 0.f ? "+" : "").arg(sh.cosVal, 0, 'f', 3)
+                                       : QString("%1%").arg(int(std::round(clampf(sh.cosVal, 0.f, 1.f) * 100.f)));
+            painter->setPen(QColor("#d9bcc2"));
+            const QString rowTxt = QString("%1. %2").arg(k + 1).arg(ck.name);
+            painter->drawText(QRectF(bx + 10.0, y, cardW - 64.0, 14.0), Qt::AlignVCenter | Qt::AlignLeft,
+                              sfm.elidedText(rowTxt, Qt::ElideRight, int(cardW - 64.0)));
+            painter->setPen(subCol);
+            painter->drawText(QRectF(bx + cardW - 54.0, y, 46.0, 14.0), Qt::AlignVCenter | Qt::AlignRight, sScore);
+            y += 15.0;
+        }
+    }
+
+    if (fromCanvas) {
+        painter->setFont(tinyFont);
+        painter->setPen(QColor("#9c7880"));
+        const QString hint = (m_pinnedConceptId == primaryId)
+                                 ? QString::fromUtf8("★ Pinned — click to unpin")
+                                 : QString::fromUtf8("Click spike to pin ★");
+        painter->drawText(QRectF(bx + 10.0, by + cardH - 14.0, cardW - 20.0, 12.0),
+                          Qt::AlignVCenter | Qt::AlignLeft, hint);
+    }
+}
+
 void XenobraneFlightItem::paint(QPainter *painter) {
+    if (m_liveFrameDirty && m_liveFollow && !m_playingFlight) {
+        m_liveFrameDirty = false;
+        syncFrame(false);
+    }
     const int W = std::max(1, int(std::round(width())));
     const int H = std::max(1, int(std::round(height())));
     if (m_fb.width() != W || m_fb.height() != H) {
         m_fb = QImage(W, H, QImage::Format_ARGB32_Premultiplied);
-        m_zbuf.resize(static_cast<std::size_t>(W * H));
+        const std::size_t nPix = static_cast<std::size_t>(W) * static_cast<std::size_t>(H);
+        m_zbuf.resize(nPix);
+        m_pickLon.resize(nPix);
+        m_pickLat.resize(nPix);
+        m_pickValid.resize(nPix);
+        m_fbDirty = true;
     }
 
     const float wEase = float(m_wrapAmt * m_wrapAmt * (3.0 - 2.0 * m_wrapAmt));
 
-    // PASS 1 & 2: Z-buffered Phong fMRI Terrain + Cyan Xenobrane Continent Wireframe
-    rasterizeTerrain(W, H, wEase);
-    rasterizeWireframe(W, H, wEase);
+    if (m_fbDirty) {
+        // PASS 2 (writes Z-buffer + Active-Brane Pick Buffer): Active Solid Sculpted 3D Brane
+        rasterizeTerrain(W, H, wEase);
+
+        if (m_pack) {
+            // PASS 1 (Z-tested + inner-shell X-ray): Lower Ghost Branes (yOff < 0, warm coral/rose)
+            std::vector<const GhostLayer *> lowerGhosts;
+            std::vector<const GhostLayer *> upperGhosts;
+            for (const auto &g : m_activeGhosts) {
+                if (g.yOff < 0.f) lowerGhosts.push_back(&g);
+                else if (g.yOff > 0.f) upperGhosts.push_back(&g);
+            }
+            std::sort(lowerGhosts.begin(), lowerGhosts.end(),
+                      [](const GhostLayer *a, const GhostLayer *b) { return a->yOff < b->yOff; });
+            std::sort(upperGhosts.begin(), upperGhosts.end(),
+                      [](const GhostLayer *a, const GhostLayer *b) { return a->yOff < b->yOff; });
+
+            for (const auto *g : lowerGhosts) {
+                rasterizeWireMesh(g->coarse, g->yOff, g->hScale, g->r, g->g, g->b, g->alpha,
+                                  1.05f, true, 0.015f, W, H, wEase);
+            }
+
+            // PASS 3: Frozen Continent Canopy Wireframe (yOff = +0.12, hScale = 0.44, subtle gold)
+            if (m_showWire) {
+                rasterizeWireMesh(m_coarseCan, kCanopyYOff, kCanopyHScale, 252, 224, 71, 62,
+                                  0.92f, false, 0.03f, W, H, wEase);
+            }
+
+            // PASS 4: Higher Ghost Branes (yOff > 0, cool cyan/sky)
+            for (const auto *g : upperGhosts) {
+                rasterizeWireMesh(g->coarse, g->yOff, g->hScale, g->r, g->g, g->b, g->alpha,
+                                  1.05f, false, 0.02f, W, H, wEase);
+            }
+        }
+        m_fbDirty = false;
+        if (m_hoverActive && !m_dragging && !m_rightDragging) {
+            updateSurfaceHover(/*triggerRepaint=*/false);
+        }
+    }
+
     painter->drawImage(0, 0, m_fb);
 
     if (!m_pack) {
@@ -1243,10 +3065,92 @@ void XenobraneFlightItem::paint(QPainter *painter) {
     painter->setRenderHint(QPainter::Antialiasing, true);
     const auto &pk = *m_pack;
     const int nT = static_cast<int>(m_steps.size());
-    const int dIdx = std::clamp(int(std::round(m_depthT)), 0, 3);
+    const int nL = pk.numTaps;
+    const int dIdx = std::clamp(int(std::round(m_depthT)), 0, std::max(0, nL - 1));
     const int tCur = nT > 0 ? std::clamp(int(std::floor(m_playT)), 0, nT - 1) : -1;
+    const float rawGap = float(m_stackGap);
+    const float effGap = (m_fullStack && nL > 8) ? (rawGap * (8.f / float(nL))) : rawGap;
 
-    // PASS 3A: Gold Token-by-Token Flight Ribbon (Token 0 -> playT) + Pulsing Spacecraft Beacon
+    // PASS 5.0: Clickable Left-Edge Layer Tags on Floating Cortical Wireframe Stack (Flat / Side Stack)
+    m_layerTagHits.clear();
+    if (wEase < 0.35f && !m_activeGhosts.empty()) {
+        QFont tagFont("monospace", 8, QFont::Bold);
+        painter->setFont(tagFont);
+        QFontMetrics tfm(tagFont);
+
+        auto drawLayerEdgeTag = [&](int lIdx, float yOff, float hScale, bool isActive, bool isUp, const QString &overrideLbl = {}) {
+            float wx, wy, wz, rx, ry, rz, sx, sy, zd;
+            mapWorldPos(-1.05f, 0.0f, 0.18f, yOff, hScale, wEase, wx, wy, wz);
+            rotWorld(wx, wy, wz, rx, ry, rz);
+            if (!projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) return;
+            if (sx < 8 || sx > W - 52 || sy < 50 || sy > H - 24) return;
+
+            const QString lbl = !overrideLbl.isEmpty()
+                                    ? overrideLbl
+                                    : ((lIdx >= 0 && lIdx < pk.tapLabels.size())
+                                           ? pk.tapLabels[lIdx]
+                                           : QString("L%1").arg(lIdx));
+            const double tw = tfm.horizontalAdvance(lbl) + 10.0;
+            const QRectF r(sx - tw - 4.0, sy - 8.0, tw, 16.0);
+            const bool isHov = (!isActive && m_hoveredLayerTag == lIdx);
+            const QColor col = isActive ? QColor("#fde047")
+                                        : (isUp ? QColor("#38bdf8") : QColor("#fb7185"));
+            painter->setBrush(isActive ? QColor(42, 18, 25, 232)
+                                       : (isHov ? QColor(34, 16, 23, 235) : QColor(14, 7, 10, 196)));
+            painter->setPen(QPen(col, (isActive || isHov) ? 1.4 : 0.8));
+            painter->drawRoundedRect(r, 3.0, 3.0);
+            painter->setPen(isActive ? QColor("#fef08a") : col);
+            painter->drawText(r, Qt::AlignCenter, lbl);
+            if (!isActive) m_layerTagHits.push_back(LayerTagHit{r, lIdx});
+        };
+
+        for (const auto &g : m_activeGhosts) {
+            drawLayerEdgeTag(g.layerIdx, g.yOff, g.hScale, false, g.yOff > 0.f);
+        }
+        const bool isFractional = std::abs(m_depthT - std::round(m_depthT)) > 0.15;
+        const QString activeTag = isFractional ? QString("ACTIVE · %1").arg(m_depthT, 0, 'f', 1) : QString();
+        drawLayerEdgeTag(dIdx, 0.f, kActiveHScale, true, false, activeTag);
+    }
+
+    // PASS 5A: Optional 20-Domain Continent Labels (OFF by default for clean active brane)
+    if (m_showDomainLabels && !pk.domains.empty()) {
+        QFont domFont("monospace", 8, QFont::Bold);
+        painter->setFont(domFont);
+        QFontMetrics dfm(domFont);
+        std::vector<QRectF> domPlaced;
+        domPlaced.reserve(pk.domains.size());
+        for (const auto &dm : pk.domains) {
+            const float hC = sampleGrid(m_curZCan, dm.lon, dm.lat);
+            float wx, wy, wz, rx, ry, rz, sx, sy, zd;
+            mapWorldPos(dm.lon, dm.lat, hC, kCanopyYOff + 0.02f, kCanopyHScale, wEase, wx, wy, wz);
+            rotWorld(wx, wy, wz, rx, ry, rz);
+            if (wEase > 0.55f && rz < -0.10f) continue;
+            if (!projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) continue;
+            if (sx < 16 || sx > W - 16 || sy < 56 || sy > H - 48) continue;
+
+            const QString lbl = shortDomainName(dm.name);
+            const double tw = dfm.horizontalAdvance(lbl) + 8.0;
+            const double th = 13.0;
+            const QRectF box(sx - tw * 0.5, sy - th * 0.5, tw, th);
+            bool overlaps = false;
+            for (const auto &ex : domPlaced) {
+                if (box.adjusted(-3, -2, 3, 2).intersects(ex)) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (overlaps) continue;
+            domPlaced.push_back(box);
+
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(QColor(14, 7, 10, 178));
+            painter->drawRoundedRect(box, 2.5, 2.5);
+            painter->setPen(dm.color);
+            painter->drawText(box, Qt::AlignCenter, lbl);
+        }
+    }
+
+    // PASS 5B: Gold Token-by-Token Flight Ribbon (Token 0 -> playT) + Pulsing Spacecraft Beacon
     if (m_showRibbon && nT > 0) {
         bool hasPrev = false;
         QPointF prevP;
@@ -1257,7 +3161,7 @@ void XenobraneFlightItem::paint(QPainter *painter) {
             unitToLonLat(u3[0], u3[1], u3[2], ln, lt);
             const float hS = sampleGrid(m_curZAct, ln, lt);
             float wx, wy, wz, rx, ry, rz, sx, sy, zd;
-            mapWorldPos(ln, lt, hS, 0.12f, wEase, wx, wy, wz);
+            mapWorldPos(ln, lt, hS + 0.04f, 0.f, kActiveHScale, wEase, wx, wy, wz);
             rotWorld(wx, wy, wz, rx, ry, rz);
             if (wEase > 0.55f && rz < -0.05f) { hasPrev = false; continue; }
             if (!projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) { hasPrev = false; continue; }
@@ -1265,8 +3169,8 @@ void XenobraneFlightItem::paint(QPainter *painter) {
             const QPointF pp(sx, sy);
             if (hasPrev && (wEase > 0.5f || std::abs(ln - prevLon) < 0.95f)) {
                 const float age = float(t + 1) / float(tCur + 1);
-                QColor col(251, 191, 36, int((0.22f + 0.72f * age) * 255.f));
-                painter->setPen(QPen(col, 1.2 + 2.2 * age, Qt::SolidLine, Qt::RoundCap));
+                QColor col(251, 191, 36, int((0.24f + 0.72f * age) * 255.f));
+                painter->setPen(QPen(col, 1.3 + 2.1 * age, Qt::SolidLine, Qt::RoundCap));
                 painter->drawLine(prevP, pp);
             }
             painter->setPen(Qt::NoPen);
@@ -1282,165 +3186,401 @@ void XenobraneFlightItem::paint(QPainter *painter) {
         unitToLonLat(m_curBeaconU3[0], m_curBeaconU3[1], m_curBeaconU3[2], bln, blt);
         const float bhS = sampleGrid(m_curZAct, bln, blt);
         float wx, wy, wz, rx, ry, rz, sx, sy, zd;
-        mapWorldPos(bln, blt, bhS, 0.14f, wEase, wx, wy, wz);
+        mapWorldPos(bln, blt, bhS + 0.06f, 0.f, kActiveHScale, wEase, wx, wy, wz);
         rotWorld(wx, wy, wz, rx, ry, rz);
         if ((wEase < 0.55f || rz > -0.05f) && projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) {
             const QPointF bp(sx, sy);
             if (hasPrev && (wEase > 0.5f || std::abs(bln - prevLon) < 0.95f)) {
-                painter->setPen(QPen(QColor("#fef08a"), 3.0, Qt::SolidLine, Qt::RoundCap));
+                painter->setPen(QPen(QColor("#fef08a"), 2.8, Qt::SolidLine, Qt::RoundCap));
                 painter->drawLine(prevP, bp);
             }
             const double pulse = 7.5 + 2.6 * std::sin(m_animSec * 8.0);
             painter->setBrush(Qt::NoBrush);
-            painter->setPen(QPen(QColor(253, 224, 71, 170), 2.0));
+            painter->setPen(QPen(QColor(253, 224, 71, 175), 2.0));
             painter->drawEllipse(bp, pulse, pulse);
             painter->setBrush(Qt::white);
             painter->setPen(QPen(QColor("#f59e0b"), 2.0));
-            painter->drawEllipse(bp, 4.5, 4.5);
+            painter->drawEllipse(bp, 4.4, 4.4);
         }
     }
 
-    // PASS 3B: Violet Depth-Orbit Spiral (D0 L9 -> D1 L19 -> D2 L29 -> D3 L39 at current token!)
-    if (m_showOrbit && tCur >= 0) {
-        bool hasPrev = false;
-        QPointF prevO;
-        float prevLonO = 0.f;
-        QFont orbFont("monospace", 8, QFont::Bold);
-        painter->setFont(orbFont);
-        for (int d = 0; d < 4; ++d) {
-            const auto &u3 = m_steps[tCur].pos3[d];
+    // PASS 5C: 3D Vertical Depth-Evolution Pillar connecting ALL layers (L0 .. L_{numTaps-1})
+    if (m_showOrbit && tCur >= 0 && nL > 0) {
+        struct PillarNode {
+            QPointF pt;
+            int layer = 0;
+            float diff = 0.f;
+            float lon = 0.f;
+            bool ok = false;
+        };
+        std::vector<PillarNode> nodes(static_cast<std::size_t>(nL));
+
+        for (int l = 0; l < nL; ++l) {
+            const auto &u3 = m_steps[tCur].pos3[static_cast<std::size_t>(l)];
             float ln, lt;
             unitToLonLat(u3[0], u3[1], u3[2], ln, lt);
-            const float hS = sampleGrid(m_curZAct, ln, lt);
+            const float diff = float(l) - float(m_depthT);
+            const float dy = diff * (m_fullStack ? effGap : (std::abs(diff) <= 1.05f ? rawGap : rawGap * 0.72f));
+            float hUse = 0.48f;
+            float hsUse = kGhostHScale;
+            if (l == dIdx) {
+                hUse = sampleGrid(m_curZAct, ln, lt) + 0.05f;
+                hsUse = kActiveHScale;
+            } else {
+                for (const auto &g : m_activeGhosts) {
+                    if (g.layerIdx == l) {
+                        hUse = sampleCoarseGrid(g.coarse, ln, lt) + 0.04f;
+                        break;
+                    }
+                }
+            }
             float wx, wy, wz, rx, ry, rz, sx, sy, zd;
-            mapWorldPos(ln, lt, hS, 0.18f + d * 0.025f, wEase, wx, wy, wz);
+            mapWorldPos(ln, lt, hUse, dy, hsUse, wEase, wx, wy, wz);
             rotWorld(wx, wy, wz, rx, ry, rz);
-            if (wEase > 0.55f && rz < -0.05f) { hasPrev = false; continue; }
-            if (!projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) { hasPrev = false; continue; }
+            if ((wEase > 0.55f && rz < -0.10f) ||
+                !projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) {
+                continue;
+            }
+            nodes[static_cast<std::size_t>(l)] = PillarNode{QPointF(sx, sy), l, diff, ln, true};
+        }
 
-            const QPointF pp(sx, sy);
-            if (hasPrev && (wEase > 0.5f || std::abs(ln - prevLonO) < 0.95f)) {
-                const bool lit = double(d) <= m_depthT + 0.05;
-                painter->setPen(QPen(lit ? QColor("#e879a8") : QColor(232, 121, 168, 95),
-                                     lit ? 2.4 : 1.2, Qt::SolidLine, Qt::RoundCap));
-                painter->drawLine(prevO, pp);
+        // Glowing dashed magenta vertical spine
+        QPen glowPen(QColor(244, 114, 182, 72), 5.2, Qt::SolidLine, Qt::RoundCap);
+        QPen dashPen(QColor(244, 114, 182, 232), 2.4, Qt::CustomDashLine, Qt::RoundCap);
+        dashPen.setDashPattern({4.0, 3.0});
+        for (int l = 1; l < nL; ++l) {
+            const auto &a = nodes[static_cast<std::size_t>(l - 1)];
+            const auto &b = nodes[static_cast<std::size_t>(l)];
+            if (!a.ok || !b.ok) continue;
+            if (wEase <= 0.5f && std::abs(a.lon - b.lon) >= 0.95f) continue;
+            painter->setPen(glowPen);
+            painter->drawLine(a.pt, b.pt);
+            painter->setPen(dashPen);
+            painter->drawLine(a.pt, b.pt);
+        }
+
+        // Layer nodes + badges (coral below, white/gold active, cyan above)
+        for (const auto &nd : nodes) {
+            if (!nd.ok) continue;
+            const bool isCur = (nd.layer == dIdx);
+            const bool isUp = (float(nd.layer) > float(m_depthT));
+            if (isCur) {
+                painter->setBrush(Qt::white);
+                painter->setPen(QPen(QColor("#fde047"), 2.0));
+                painter->drawEllipse(nd.pt, 5.2, 5.2);
+            } else {
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(isUp ? QColor("#38bdf8") : QColor("#fb7185"));
+                painter->drawEllipse(nd.pt, 3.4, 3.4);
             }
-            painter->setPen(Qt::NoPen);
-            painter->setBrush(d == dIdx ? QColor("#ff9ec4") : QColor("#e879a8"));
-            painter->drawEllipse(pp, d == dIdx ? 4.4 : 2.8, d == dIdx ? 4.4 : 2.8);
-            if (d == 0 || d == 3) {
-                painter->setPen(QColor("#ffd6e7"));
-                painter->drawText(pp + QPointF(6, -4), QString("D%1").arg(d));
+
+            if (isCur || (!m_fullStack && std::abs(nd.diff) <= 1.05f) || (m_fullStack && (nd.layer == 0 || nd.layer == nL - 1))) {
+                QFont nf("monospace", isCur ? 9 : 8, isCur ? QFont::Bold : QFont::DemiBold);
+                painter->setFont(nf);
+                const QString lbl = (nd.layer < pk.tapLabels.size())
+                                        ? pk.tapLabels[nd.layer]
+                                        : QString("L%1").arg(nd.layer);
+                const QColor badgeCol = isCur ? QColor("#fde047")
+                                              : (isUp ? QColor("#7dd3fc") : QColor("#fda4af"));
+                QFontMetrics nfm(nf);
+                const QRectF bRect(nd.pt.x() + 7.0, nd.pt.y() - 7.0, nfm.horizontalAdvance(lbl) + 8.0, 14.0);
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(QColor(14, 7, 10, 200));
+                painter->drawRoundedRect(bRect, 2.5, 2.5);
+                painter->setPen(badgeCol);
+                painter->drawText(bRect, Qt::AlignCenter, lbl);
             }
-            prevO = pp;
-            prevLonO = ln;
-            hasPrev = true;
         }
     }
 
-    // PASS 3C: Top-10 Hot Concept Peaks + Non-Overlapping Callout Badges
-    m_hoverPts.clear();
+    // PASS 5D: Optional Static Top-5 Peak Callout Badges (OFF by default — hover active brane to inspect spikes cleanly!)
     std::vector<QRectF> placed;
-    QFont lblFont("monospace", 8, QFont::DemiBold);
-    painter->setFont(lblFont);
-    QFontMetrics fm(lblFont);
-
-    for (int rank = 0; rank < static_cast<int>(m_top10.size()); ++rank) {
-        const int id = m_top10[rank];
-        const float hS = sampleGrid(m_curZAct, pk.lon[id], pk.lat[id]);
+    bool hasPinnedProj = false;
+    QPointF pinnedPt;
+    QRectF pinnedBox;
+    QString pinnedTag;
+    if (m_pinnedConceptId >= 0 && m_pinnedConceptId < pk.numConcepts) {
+        const int pid = m_pinnedConceptId;
+        const float hA = sampleGrid(m_curZAct, pk.lon[pid], pk.lat[pid]);
         float wx, wy, wz, rx, ry, rz, sx, sy, zd;
-        mapWorldPos(pk.lon[id], pk.lat[id], hS, 0.02f, wEase, wx, wy, wz);
+        mapWorldPos(pk.lon[pid], pk.lat[pid], hA + 0.06f, 0.f, kActiveHScale, wEase, wx, wy, wz);
         rotWorld(wx, wy, wz, rx, ry, rz);
-        if (wEase > 0.55f && rz < 0.05f) continue;
-        if (!projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) continue;
+        if ((wEase < 0.55f || rz > -0.05f) &&
+            projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) {
+            pinnedPt = QPointF(sx, sy);
+            QFont pf("monospace", 9, QFont::Bold);
+            QFontMetrics pfm(pf);
+            pinnedTag = QString::fromUtf8("★ ") + pk.concepts[pid].name.left(28);
+            pinnedBox = QRectF(sx + 13.0, sy - 9.0, pfm.horizontalAdvance(pinnedTag) + 12.0, 18.0);
+            placed.push_back(pinnedBox);
+            hasPinnedProj = true;
+        }
+    }
 
-        m_hoverPts.push_back(HoverPt{sx, sy, id, m_rawSims[id]});
+    if (m_showPeakLabels && !m_top10.empty()) {
+        QFont lblFont("monospace", 8, QFont::DemiBold);
+        painter->setFont(lblFont);
+        QFontMetrics fm(lblFont);
+
+        for (int rank = 0; rank < std::min(5, static_cast<int>(m_top10.size())); ++rank) {
+            const int id = m_top10[rank];
+            const float hS = sampleGrid(m_curZAct, pk.lon[id], pk.lat[id]);
+            float wx, wy, wz, rx, ry, rz, sx, sy, zd;
+            mapWorldPos(pk.lon[id], pk.lat[id], hS + 0.03f, 0.f, kActiveHScale, wEase, wx, wy, wz);
+            rotWorld(wx, wy, wz, rx, ry, rz);
+            if (wEase > 0.55f && rz < 0.05f) continue;
+            if (!projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) continue;
+
+            QColor pinCol = rank < 3 ? QColor("#f472b6") : QColor("#fde047");
+            const int di = pk.concepts[id].domainIdx;
+            if (di >= 0 && std::size_t(di) < pk.domains.size()) {
+                pinCol = pk.domains[static_cast<std::size_t>(di)].color;
+            }
+            painter->setPen(QPen(pinCol, 1.4));
+            painter->setBrush(Qt::white);
+            painter->drawEllipse(QPointF(sx, sy), rank == 0 ? 4.2 : 3.2, rank == 0 ? 4.2 : 3.2);
+
+            if (sx < 14 || sx > W - 150 || sy < 54 || sy > H - 46) continue;
+            const QString txt = QString("%1. %2").arg(rank + 1).arg(pk.concepts[id].name.left(24));
+            const double tw = fm.horizontalAdvance(txt) + 10.0;
+            const double th = 16.0;
+            const double yOffsets[3] = {-8.0, -26.0, 10.0};
+            QRectF chosen;
+            bool okPlace = false;
+            for (double yo : yOffsets) {
+                const QRectF cand(sx + 8.0, sy + yo, tw, th);
+                bool overlaps = false;
+                for (const auto &ex : placed) {
+                    if (cand.adjusted(-4, -3, 4, 3).intersects(ex)) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (!overlaps) {
+                    chosen = cand;
+                    okPlace = true;
+                    break;
+                }
+            }
+            if (!okPlace) continue;
+            placed.push_back(chosen);
+
+            painter->setBrush(QColor(20, 9, 13, 234));
+            painter->setPen(QPen(pinCol, rank == 0 ? 1.4 : 1.0));
+            painter->drawRoundedRect(chosen, 3.0, 3.0);
+            painter->setPen(QColor("#f8fafc"));
+            painter->drawText(chosen.adjusted(5, 0, -4, 0), Qt::AlignVCenter | Qt::AlignLeft, txt);
+        }
+    }
+
+    // PASS 5E: Search-Pinned ★ Concept Beacon
+    if (hasPinnedProj) {
+        const double ringR = 9.5 + 2.0 * std::sin(m_animSec * 6.5);
+        painter->setBrush(Qt::NoBrush);
+        painter->setPen(QPen(QColor("#fde047"), 2.2));
+        painter->drawEllipse(pinnedPt, ringR, ringR);
+        painter->setBrush(QColor("#fde047"));
         painter->setPen(Qt::NoPen);
-        painter->setBrush(rank < 3 ? QColor("#f472b6") : QColor("#fde047"));
-        painter->drawEllipse(QPointF(sx, sy), rank < 3 ? 4.2 : 3.0, rank < 3 ? 4.2 : 3.0);
+        painter->drawEllipse(pinnedPt, 3.6, 3.6);
 
-        if (sx < 14 || sx > W - 150 || sy < 52 || sy > H - 46) continue;
-        const QString txt = QString("%1. %2").arg(rank + 1).arg(pk.concepts[id].name.left(24));
-        const double tw = fm.horizontalAdvance(txt) + 10.0;
-        const double th = 16.0;
-        const QRectF box(sx + 8.0, sy - 8.0, tw, th);
-        bool overlaps = false;
-        for (const auto &ex : placed) {
-            if (box.adjusted(-4, -3, 4, 3).intersects(ex)) {
-                overlaps = true;
-                break;
+        QFont pf("monospace", 9, QFont::Bold);
+        painter->setFont(pf);
+        painter->setBrush(QColor(22, 10, 14, 240));
+        painter->setPen(QPen(QColor("#fde047"), 1.3));
+        painter->drawRoundedRect(pinnedBox, 3.5, 3.5);
+        painter->setPen(QColor("#fef08a"));
+        painter->drawText(pinnedBox, Qt::AlignCenter, pinnedTag);
+    }
+
+    // PASS 5F: Hover-to-Focus Active Brane Spike Inspector (always crisp & on top!)
+    if (m_sidebarHoverId >= 0 && m_sidebarHoverId < pk.numConcepts) {
+        const int sid = m_sidebarHoverId;
+        const float hPeak = sampleGrid(m_curZAct, pk.lon[sid], pk.lat[sid]);
+        float wx, wy, wz, rx, ry, rz, sx, sy, zd;
+        mapWorldPos(pk.lon[sid], pk.lat[sid], hPeak + 0.03f, 0.f, kActiveHScale, wEase, wx, wy, wz);
+        rotWorld(wx, wy, wz, rx, ry, rz);
+        if ((wEase < 0.55f || rz > -0.10f) &&
+            projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) {
+            QColor col("#fde047");
+            const int di = pk.concepts[static_cast<std::size_t>(sid)].domainIdx;
+            if (di >= 0 && std::size_t(di) < pk.domains.size()) {
+                col = pk.domains[static_cast<std::size_t>(di)].color;
+            }
+            const QPointF pt(sx, sy);
+            const double pulseR = 11.0 + 2.5 * std::sin(m_animSec * 7.5);
+            painter->setBrush(Qt::NoBrush);
+            painter->setPen(QPen(col, 2.2));
+            painter->drawEllipse(pt, pulseR, pulseR);
+            painter->setBrush(Qt::white);
+            painter->setPen(QPen(col, 2.0));
+            painter->drawEllipse(pt, 4.6, 4.6);
+
+            drawFocusInspectorCard(painter, W, H, pt, sid, {}, hPeak, false);
+        }
+    } else if (m_hoverSurfaceValid && !m_hoverSpikes.empty()) {
+        // 1. Focus reticle at exact hovered active-brane surface point
+        float wx, wy, wz, rx, ry, rz, hxScr, hyScr, hzd;
+        mapWorldPos(m_hoverLon, m_hoverLat, m_hoverH + 0.015f, 0.f, kActiveHScale, wEase, wx, wy, wz);
+        rotWorld(wx, wy, wz, rx, ry, rz);
+        const bool hasHitScr = projectPt(rx, ry, rz, float(W), float(H), wEase, hxScr, hyScr, hzd);
+        const QPointF hitPt = hasHitScr ? QPointF(hxScr, hyScr) : m_hoverPos;
+
+        painter->setBrush(Qt::NoBrush);
+        painter->setPen(QPen(QColor(255, 255, 255, 130), 1.2));
+        painter->drawEllipse(hitPt, 6.5, 6.5);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor(255, 255, 255, 210));
+        painter->drawEllipse(hitPt, 2.0, 2.0);
+
+        // 2. Spotlight runner-up & primary concept peaks driving this spike
+        QPointF peak0Pt = hitPt;
+        const int cid0 = m_hoverSpikes[0].conceptId;
+        for (int k = static_cast<int>(m_hoverSpikes.size()) - 1; k >= 0; --k) {
+            const int cid = m_hoverSpikes[static_cast<std::size_t>(k)].conceptId;
+            const float hC = sampleGrid(m_curZAct, pk.lon[cid], pk.lat[cid]);
+            float cwx, cwy, cwz, crx, cry, crz, csx, csy, czd;
+            mapWorldPos(pk.lon[cid], pk.lat[cid], hC + 0.025f, 0.f, kActiveHScale, wEase, cwx, cwy, cwz);
+            rotWorld(cwx, cwy, cwz, crx, cry, crz);
+            if (!projectPt(crx, cry, crz, float(W), float(H), wEase, csx, csy, czd)) continue;
+
+            QColor col("#fde047");
+            const int di = pk.concepts[static_cast<std::size_t>(cid)].domainIdx;
+            if (di >= 0 && std::size_t(di) < pk.domains.size()) {
+                col = pk.domains[static_cast<std::size_t>(di)].color;
+            }
+            const QPointF cpt(csx, csy);
+            if (k == 0) {
+                peak0Pt = cpt;
+                const double dist = std::hypot(cpt.x() - hitPt.x(), cpt.y() - hitPt.y());
+                if (dist > 6.0 && dist < 160.0) {
+                    QPen leadPen(col, 1.3, Qt::DashLine);
+                    painter->setPen(leadPen);
+                    painter->drawLine(hitPt, cpt);
+                }
+                const double ringR = 10.0 + 2.2 * std::sin(m_animSec * 7.5);
+                painter->setBrush(Qt::NoBrush);
+                painter->setPen(QPen(col, 2.0));
+                painter->drawEllipse(cpt, ringR, ringR);
+                painter->setBrush(Qt::white);
+                painter->setPen(QPen(col, 2.0));
+                painter->drawEllipse(cpt, 4.4, 4.4);
+            } else {
+                painter->setPen(QPen(col, 1.0));
+                painter->setBrush(QColor(255, 255, 255, 195));
+                painter->drawEllipse(cpt, 2.6, 2.6);
             }
         }
-        if (overlaps) continue;
-        placed.push_back(box);
 
-        painter->setBrush(QColor(22, 10, 14, 232));
-        painter->setPen(QPen(rank < 3 ? QColor("#e85d75") : QColor("#e4b267"), rank < 3 ? 1.3 : 0.9));
-        painter->drawRoundedRect(box, 3.0, 3.0);
-        painter->setPen(rank < 3 ? QColor("#ffd6dc") : QColor("#fce8b8"));
-        painter->drawText(box.adjusted(5, 0, -4, 0), Qt::AlignVCenter | Qt::AlignLeft, txt);
+        // 3. Floating Spike Inspector Card right beside the hovered spike
+        drawFocusInspectorCard(painter, W, H, peak0Pt, cid0, m_hoverSpikes,
+                               std::max(m_hoverH, m_hoverSpikes[0].height), true);
     }
 }
 
 void XenobraneFlightItem::hoverMoveEvent(QHoverEvent *event) {
+    m_hoverActive = true;
     m_hoverPos = event->position();
-    if (!m_pack) return;
-    int best = -1;
-    float bestD2 = 169.f;
-    for (int i = 0; i < static_cast<int>(m_hoverPts.size()); ++i) {
-        const float dx = m_hoverPts[i].sx - float(m_hoverPos.x());
-        const float dy = m_hoverPts[i].sy - float(m_hoverPos.y());
-        const float d2 = dx * dx + dy * dy;
-        if (d2 < bestD2) {
-            bestD2 = d2;
-            best = i;
-        }
-    }
-    QString next;
-    if (best >= 0) {
-        const auto &hp = m_hoverPts[best];
-        const auto &c = m_pack->concepts[hp.conceptId];
-        next = QString("%1  ·  %2  ·  cos %3%4")
-                   .arg(c.fullName, c.domain, hp.cosVal >= 0.f ? "+" : "")
-                   .arg(hp.cosVal, 0, 'f', 3);
-    }
-    if (next != m_hoverText) {
-        m_hoverText = next;
-        emit hoverChanged();
-    }
+    updateSurfaceHover();
 }
 
 void XenobraneFlightItem::hoverLeaveEvent(QHoverEvent *) {
+    m_hoverActive = false;
+    m_peakDwellTimer.stop();
+    m_dwellTargetKey.clear();
+    m_activePeakKey.clear();
+    m_hoveredLayerTag = -1;
+    m_hoverSurfaceValid = false;
+    m_hoverSpikes.clear();
+    m_hoverConcepts.clear();
+    setCursor(Qt::ArrowCursor);
     if (!m_hoverText.isEmpty()) {
         m_hoverText.clear();
-        emit hoverChanged();
     }
+    emit hoverChanged();
+    update();
 }
 
 void XenobraneFlightItem::mousePressEvent(QMouseEvent *event) {
+    m_pressPos = event->position();
+    m_lastMouse = event->position();
+    m_dragMoved = false;
     if (event->button() == Qt::LeftButton) {
         m_dragging = true;
-        m_lastMouse = event->position();
+    } else if (event->button() == Qt::RightButton) {
+        m_rightDragging = true;
     }
 }
 
 void XenobraneFlightItem::mouseMoveEvent(QMouseEvent *event) {
-    if (!m_dragging) return;
+    if (!m_dragging && !m_rightDragging) return;
     const QPointF cur = event->position();
     const QPointF delta = cur - m_lastMouse;
     m_lastMouse = cur;
-    m_yaw += delta.x() * 0.007;
-    const double minP = m_wrapAmt > 0.3 ? -1.45 : 0.05;
-    m_pitch = std::clamp(m_pitch + delta.y() * 0.007, minP, 1.53);
+    if ((cur - m_pressPos).manhattanLength() > 4.0) {
+        m_dragMoved = true;
+    }
+    if (m_dragging) {
+        m_yaw += delta.x() * 0.007;
+        const double minP = m_wrapAmt > 0.3 ? -1.45 : -0.35;
+        m_pitch = std::clamp(m_pitch + delta.y() * 0.007, minP, 1.53);
+    } else if (m_rightDragging) {
+        const double factor = std::exp(-delta.y() * 0.006);
+        m_zoom = std::clamp(m_zoom * factor, 0.45, 2.8);
+    }
+    m_fbDirty = true;
     update();
 }
 
 void XenobraneFlightItem::mouseReleaseEvent(QMouseEvent *event) {
-    if (event->button() == Qt::LeftButton) m_dragging = false;
+    if (event->button() == Qt::LeftButton) {
+        const bool wasClick = m_dragging && !m_dragMoved;
+        m_dragging = false;
+        if (wasClick) {
+            // 1. Click on a floating Full Stack layer tag -> jump smoothly to that layer
+            for (const auto &lt : m_layerTagHits) {
+                if (lt.rect.adjusted(-3, -2, 3, 2).contains(event->position())) {
+                    setDepthT(double(lt.layerIdx));
+                    return;
+                }
+            }
+            // 2. Click on a hovered active-brane spike -> pin / unpin ★ beacon (+ immediate SelfIE decode on active peaks)
+            if (m_hoverSurfaceValid && !m_hoverSpikes.empty()) {
+                const int cid = m_hoverSpikes[0].conceptId;
+                const float localPeakH = std::max(m_hoverH, m_hoverSpikes[0].height);
+                if (m_pack && !m_steps.empty() && m_selfIeEnabled && !m_decodeEndpoint.isEmpty() &&
+                    localPeakH >= kSelfIeSpikeThreshold) {
+                    const int stepIdx = std::clamp(int(std::round(m_playT)), 0, static_cast<int>(m_steps.size()) - 1);
+                    const int dIdx = std::clamp(int(std::round(m_depthT)), 0, std::max(0, m_pack->numTaps - 1));
+                    schedulePeakDecode(stepIdx, dIdx, cid, localPeakH, m_hoverSpikes, /*immediate=*/true);
+                }
+                setPinnedConceptId(m_pinnedConceptId == cid ? -1 : cid);
+                return;
+            }
+        }
+        if (m_hoverActive) updateSurfaceHover();
+    } else if (event->button() == Qt::RightButton) {
+        m_rightDragging = false;
+        if (m_hoverActive) updateSurfaceHover();
+    }
 }
 
 void XenobraneFlightItem::wheelEvent(QWheelEvent *event) {
-    const double factor = event->angleDelta().y() > 0 ? 1.09 : 0.92;
-    m_zoom = std::clamp(m_zoom * factor, 0.55, 2.8);
+    const double dy = double(event->angleDelta().y());
+    if (std::abs(dy) < 1e-3) return;
+    const bool ctrl = (event->modifiers() & Qt::ControlModifier) != 0;
+    const bool shift = (event->modifiers() & Qt::ShiftModifier) != 0;
+
+    // In Full Stack mode (or with Shift held), mouse wheel scrolls smoothly through the cortical layers!
+    if (((m_fullStack && !ctrl) || shift) && numTaps() > 1) {
+        const double notches = dy / 120.0;
+        stepDepth(notches * 0.35);
+        event->accept();
+        return;
+    }
+
+    const double factor = dy > 0 ? 1.09 : 0.92;
+    m_zoom = std::clamp(m_zoom * factor, 0.45, 2.8);
+    m_fbDirty = true;
     update();
+    event->accept();
 }

@@ -215,7 +215,7 @@ void Backend::discoverModels() {
     QStringList foundModels;
     QStringList foundSpaces = {QString()};
     QStringList foundTapLenses;
-    QStringList foundXeno = {QString()};
+    QStringList foundXeno;
 
     QStringList searchRoots = {
         m_repoRoot + "/models",
@@ -260,6 +260,17 @@ void Backend::discoverModels() {
         }
     }
 
+    auto xenoRank = [](const QString &path) -> int {
+        const QString fn = QFileInfo(path).fileName().toLower();
+        if (fn.contains("fhk-10k") || fn.contains("fhk_10k") || fn.contains("fhk-10000")) return 0;
+        if (fn.contains("fhk")) return 1;
+        return 2;
+    };
+    std::stable_sort(foundXeno.begin(), foundXeno.end(), [&](const QString &a, const QString &b) {
+        const int ra = xenoRank(a), rb = xenoRank(b);
+        return (ra != rb) ? (ra < rb) : (QFileInfo(a).fileName() < QFileInfo(b).fileName());
+    });
+
     m_models = foundModels;
     m_spacePacks = foundSpaces;
     m_tapLensPacks = foundTapLenses;
@@ -272,8 +283,8 @@ void Backend::discoverModels() {
     if ((m_spacePath.isEmpty() || !m_spacePacks.contains(m_spacePath)) && m_spacePacks.size() > 1) {
         m_spacePath = m_spacePacks[1];
     }
-    if ((m_xenobranePath.isEmpty() || !m_xenobranePacks.contains(m_xenobranePath)) && m_xenobranePacks.size() > 1) {
-        m_xenobranePath = m_xenobranePacks[1];
+    if ((m_xenobranePath.isEmpty() || !m_xenobranePacks.contains(m_xenobranePath)) && !m_xenobranePacks.isEmpty()) {
+        m_xenobranePath = m_xenobranePacks.first();
     }
     resolveTapLensForSpace();
     emit spaceChanged();
@@ -1256,17 +1267,44 @@ void Backend::fitXenobraneLive(int maxConcepts) {
         emit xenobraneChanged();
         return;
     }
-    m_xenobraneFitBusy = true;
-    m_xenobraneFitStatus = tr("Calibrating 4-depth Plato's Key on live NemoChonk (%1 concepts)…").arg(maxConcepts);
-    emit xenobraneChanged();
+    const QString home = QDir::homePath();
+    const QString xenoRoot = home + "/Code/Xenobrane";
+    const QString fhk10kJson = xenoRoot + "/data/probes/full_human_knowledge_10000.json";
+    const QString fhk10kAtlasCache = xenoRoot + "/cache/analysis/platos_key/fhk_xenobrane_10000_atlas.npz";
+    const QString fhk10kAtlasData = xenoRoot + "/data/fhk_xenobrane_10000_atlas.npz";
+    const QString fhk10kAtlas = QFileInfo::exists(fhk10kAtlasCache) ? fhk10kAtlasCache : fhk10kAtlasData;
+
+    const QString fhk1kJson = xenoRoot + "/data/probes/full_human_knowledge_1000.json";
+    const QString fhk1kAtlasCache = xenoRoot + "/cache/analysis/platos_key/fhk_xenobrane_1000_atlas.npz";
+    const QString fhk1kAtlasData = xenoRoot + "/data/fhk_xenobrane_1000_atlas.npz";
+    const QString fhk1kAtlas = QFileInfo::exists(fhk1kAtlasCache) ? fhk1kAtlasCache : fhk1kAtlasData;
 
     const QString py = resolvePythonBinary();
     QStringList args = {
         script,
         "--server-url", QString("http://%1:%2").arg(m_host).arg(m_port),
-        "--max-concepts", QString::number(std::clamp(maxConcepts, 64, 1000)),
+        "--max-concepts", QString::number(std::clamp(maxConcepts, 64, 10000)),
     };
+    QString atlasTag = "Xenobrane";
+    if (QFileInfo::exists(fhk10kAtlas) && QFileInfo::exists(fhk10kJson)) {
+        args << "--atlas-npz" << fhk10kAtlas
+             << "--concepts-json" << fhk10kJson
+             << "--out" << (m_repoRoot + "/results/xenobrane/nemochonk-nano-95b-fhk-10k-xenobrane.bin");
+        atlasTag = "FHK-10K";
+    } else if (QFileInfo::exists(fhk1kAtlas) && QFileInfo::exists(fhk1kJson)) {
+        args << "--atlas-npz" << fhk1kAtlas
+             << "--concepts-json" << fhk1kJson
+             << "--out" << (m_repoRoot + "/results/xenobrane/nemochonk-nano-95b-fhk-xenobrane.bin");
+        atlasTag = "FHK-1K";
+    }
     if (!m_modelDir.isEmpty()) args << "--model-dir" << m_modelDir;
+
+    m_xenobraneFitBusy = true;
+    m_xenobraneFitStatus = tr("Calibrating %1 Plato's Key on live NemoChonk (%2 concepts)…")
+                               .arg(atlasTag)
+                               .arg(std::clamp(maxConcepts, 64, 10000));
+    emit xenobraneChanged();
+
     appendLog("$ " + py + " " + args.join(' ') + "\n");
     m_xenoProc.start(py, args);
 }
@@ -1275,12 +1313,23 @@ void Backend::buildXenobraneBootstrap() {
     if (m_xenobraneFitBusy) return;
     const QString script = m_repoRoot + "/tools/fit_xenobrane.py";
     if (!QFileInfo::exists(script)) return;
+    const QString xenoRoot = QDir::homePath() + "/Code/Xenobrane";
+    const QString fhk10kJson = xenoRoot + "/data/probes/full_human_knowledge_10000.json";
+    const QString fhk10kAtlasCache = xenoRoot + "/cache/analysis/platos_key/fhk_xenobrane_10000_atlas.npz";
+    const QString fhk10kAtlasData = xenoRoot + "/data/fhk_xenobrane_10000_atlas.npz";
+    const QString fhk10kAtlas = QFileInfo::exists(fhk10kAtlasCache) ? fhk10kAtlasCache : fhk10kAtlasData;
+
     m_xenobraneFitBusy = true;
     m_xenobraneFitStatus = tr("Building zero-GPU bootstrap Xenobrane pack…");
     emit xenobraneChanged();
 
     const QString py = resolvePythonBinary();
     QStringList args = {script, "--bootstrap"};
+    if (QFileInfo::exists(fhk10kAtlas) && QFileInfo::exists(fhk10kJson)) {
+        args << "--atlas-npz" << fhk10kAtlas
+             << "--concepts-json" << fhk10kJson
+             << "--out" << (m_repoRoot + "/results/xenobrane/nemochonk-nano-95b-fhk-10k-xenobrane.bin");
+    }
     if (!m_modelDir.isEmpty()) args << "--model-dir" << m_modelDir;
     appendLog("$ " + py + " " + args.join(' ') + "\n");
     m_xenoProc.start(py, args);

@@ -57,8 +57,8 @@ __global__ void pack_mtp_cat_f32_kernel(
 __global__ void capture_wide_resid_tap_bf16_kernel(
     const float* __restrict__ streams,
     const __nv_bfloat16* __restrict__ readout_logit,
-    __nv_bfloat16* __restrict__ tap_buf,  // [TB, 4, H]
-    int tap_idx, int H, int num_res) {
+    __nv_bfloat16* __restrict__ tap_buf,  // [TB, num_taps, H]
+    int tap_idx, int num_taps, int H, int num_res) {
   const int tok = static_cast<int>(blockIdx.y);
   const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
   if (i >= H) return;
@@ -70,7 +70,7 @@ __global__ void capture_wide_resid_tap_bf16_kernel(
     sum += w * streams[base + static_cast<std::size_t>(s) * H + i];
   }
   const std::size_t dst_off =
-      (static_cast<std::size_t>(tok) * 4ULL + static_cast<std::size_t>(tap_idx)) * H + i;
+      (static_cast<std::size_t>(tok) * static_cast<std::size_t>(num_taps) + static_cast<std::size_t>(tap_idx)) * H + i;
   tap_buf[dst_off] = __float2bfloat16_rn(sum);
 }
 
@@ -161,6 +161,39 @@ __global__ void add_wide_resid_steering_f32_kernel(
   for (int s = 0; s < num_res; ++s) {
     streams[base + static_cast<std::size_t>(s) * H + i] +=
         block_delta[static_cast<std::size_t>(s) * H + i];
+  }
+}
+
+// Single-block per-stream RMS-matched Wide Residual patch for Patchscopes / SelfIE peak decoding.
+// Matches each of the `num_res` wide residual streams' live RMS norm so patching never causes norm shock!
+__global__ void patch_wide_resid_rms_matched_f32_kernel(
+    float* __restrict__ streams,
+    const float* __restrict__ unit_vec,  // [H] unit-RMS FP32 vector
+    int tok_slot, int H, int num_res, float scale, float blend) {
+  __shared__ float smem[256];
+  const int tid = static_cast<int>(threadIdx.x);
+  const std::size_t tok_base =
+      static_cast<std::size_t>(tok_slot) * static_cast<std::size_t>(num_res) * H;
+  for (int s = 0; s < num_res; ++s) {
+    float* st = streams + tok_base + static_cast<std::size_t>(s) * H;
+    float local_sq = 0.0f;
+    for (int i = tid; i < H; i += static_cast<int>(blockDim.x)) {
+      const float v = st[i];
+      local_sq += v * v;
+    }
+    smem[tid] = local_sq;
+    __syncthreads();
+    for (int stride = static_cast<int>(blockDim.x) / 2; stride > 0; stride >>= 1) {
+      if (tid < stride) smem[tid] += smem[tid + stride];
+      __syncthreads();
+    }
+    const float rms = sqrtf(smem[0] / static_cast<float>(H) + 1e-6f);
+    const float gain = rms * scale;
+    const float keep = 1.0f - blend;
+    for (int i = tid; i < H; i += static_cast<int>(blockDim.x)) {
+      st[i] = keep * st[i] + blend * (unit_vec[i] * gain);
+    }
+    __syncthreads();
   }
 }
 
@@ -306,15 +339,34 @@ NemoChonkRuntime::NemoChonkRuntime(const CheckpointManifest& manifest, const Run
 
   cache_ = std::make_unique<Mxfp4ExpertCache>(manifest_, ccfg);
   const int nb = static_cast<int>(spine_.blocks().size());
-  if (nb >= 4) {
-    tap_blocks_[0] = std::max(0, nb / 4 - 1);
-    tap_blocks_[1] = std::max(0, nb / 2 - 1);
-    tap_blocks_[2] = std::max(0, (3 * nb) / 4 - 1);
-    tap_blocks_[3] = nb - 1;
+  tap_blocks_.clear();
+  if (!opts_.tap_blocks.empty()) {
+    for (int b : opts_.tap_blocks) {
+      const int cb = std::clamp(b, 0, std::max(0, nb - 1));
+      if (std::find(tap_blocks_.begin(), tap_blocks_.end(), cb) == tap_blocks_.end()) {
+        tap_blocks_.push_back(cb);
+      }
+    }
+    std::sort(tap_blocks_.begin(), tap_blocks_.end());
+    if (tap_blocks_.size() > 40) tap_blocks_.resize(40);
+  }
+  if (tap_blocks_.empty()) {
+    if (nb >= 8) {
+      // Full-model 8-layer cortical stack (for 40 blocks: 4,9,14,19,24,29,34,39 — exact quartile superset of 9,19,29,39!)
+      for (int k = 1; k <= 8; ++k) {
+        tap_blocks_.push_back(std::max(0, (k * nb) / 8 - 1));
+      }
+    } else if (nb >= 4) {
+      tap_blocks_ = {std::max(0, nb / 4 - 1), std::max(0, nb / 2 - 1),
+                     std::max(0, (3 * nb) / 4 - 1), nb - 1};
+    } else if (nb > 0) {
+      tap_blocks_ = {nb - 1};
+    }
   }
   steer_block_active_.assign(static_cast<std::size_t>(std::max(1, nb)), 0);
-  if (!opts_.tap_socket.empty()) {
-    tap_streamer_ = std::make_unique<TapStreamer>(opts_.tap_socket, manifest_.config.dim, 4);
+  if (!opts_.tap_socket.empty() && !tap_blocks_.empty()) {
+    tap_streamer_ = std::make_unique<TapStreamer>(
+        opts_.tap_socket, manifest_.config.dim, static_cast<std::int32_t>(tap_blocks_.size()));
   }
   reset_state();
 }
@@ -442,9 +494,10 @@ void NemoChonkRuntime::allocate_state_and_scratch() {
   LECHATON_CUDA_CHECK(cudaMallocHost(&h_argmax_id_, static_cast<std::size_t>(kMaxBatch) * sizeof(std::int32_t)));
   h_res_mask_.assign(static_cast<std::size_t>(c.moe.num_experts), 0);
 
-  // Live 4-depth tap & multi-block FP32 extraction scratch (~576 KiB total)
+  // Live multi-depth tap & multi-block FP32 extraction scratch (sized for up to 40 blocks)
+  const std::size_t live_tap_slots = std::max<std::size_t>(4ULL, std::max<std::size_t>(tap_blocks_.size(), spine_.blocks().size()));
   LECHATON_CUDA_CHECK(cudaMalloc(
-      &d_tap_buf_, static_cast<std::size_t>(kMaxBatch) * 4ULL * static_cast<std::size_t>(H) * sizeof(__nv_bfloat16)));
+      &d_tap_buf_, static_cast<std::size_t>(kMaxBatch) * live_tap_slots * static_cast<std::size_t>(H) * sizeof(__nv_bfloat16)));
   extract_buf_slots_ = std::max<std::size_t>(4ULL, spine_.blocks().size());
   d_extract_buf_ = malloc_f32(extract_buf_slots_ * static_cast<std::size_t>(H));
 }
@@ -520,6 +573,7 @@ void NemoChonkRuntime::free_state_and_scratch() {
   cf(d_extract_buf_);
   extract_buf_slots_ = 0;
   cf(d_steer_table_);
+  cf(d_patch_vec_);
 
   if (h_embed_tmp_) { cudaFreeHost(h_embed_tmp_); h_embed_tmp_ = nullptr; }
   if (h_topk_ids_) { cudaFreeHost(h_topk_ids_); h_topk_ids_ = nullptr; }
@@ -1019,7 +1073,7 @@ std::vector<float> NemoChonkRuntime::extract_taps_last_token(
     const std::vector<std::int32_t>& prompt_ids) {
   return extract_taps(
       prompt_ids,
-      {tap_blocks_[0], tap_blocks_[1], tap_blocks_[2], tap_blocks_[3]},
+      tap_blocks_,
       TapPoolMode::Last,
       TapReadoutMode::Final);
 }
@@ -1090,7 +1144,8 @@ void NemoChonkRuntime::forward_batch_tokens(
     float* host_logits_out, std::int32_t* host_argmax_out,
     bool save_gdp_snaps, bool last_token_logits_only,
     int capture_extract_block, bool capture_extract_all_taps,
-    const BatchTapCapture* tap_cap) {
+    const BatchTapCapture* tap_cap,
+    const ResidualPatch* patch) {
   LECHATON_CUDA_CHECK(cudaSetDevice(opts_.primary_device));
   if (TB <= 0 || TB > kMaxBatch) {
     throw std::runtime_error("NemoChonkRuntime::forward_batch_tokens: TB must be in 1..4");
@@ -1108,11 +1163,16 @@ void NemoChonkRuntime::forward_batch_tokens(
   const int topk = c.moe.num_experts_per_tok;
   const int base_pos = seq_len_;
   const bool allow_r1 = (opts_.sidecar_device >= 0);
-  const bool capture_live_taps = (tap_streamer_ && tap_streamer_->has_listener());
+  const bool capture_live_taps = (!suppress_taps_ && tap_streamer_ && tap_streamer_->has_listener());
 
   // 1. Embed TB tokens and broadcast across 3 wide residual streams
   embed_tokens_to_gpu(token_ids, TB, d_embed_);
   kernels::launch_wide_resid_init_f32(d_embed_, d_streams_, TB, H, num_res, compute_stream_);
+  if (patch != nullptr && patch->d_unit_vec != nullptr && patch->block_idx == -1 &&
+      patch->tok_slot >= 0 && patch->tok_slot < TB) {
+    patch_wide_resid_rms_matched_f32_kernel<<<1, 256, 0, compute_stream_>>>(
+        d_streams_, patch->d_unit_vec, patch->tok_slot, H, num_res, patch->scale, patch->blend);
+  }
 
   // 2. Run all 40 fused decoder blocks with ZERO-STALL Shortcut-MoE pipeline!
   std::vector<std::pair<int, int>> unique_req;
@@ -1297,6 +1357,13 @@ void NemoChonkRuntime::forward_batch_tokens(
       }
     }
 
+    // Optional Patchscopes / SelfIE single-token RMS-matched residual injection
+    if (patch != nullptr && patch->d_unit_vec != nullptr && patch->block_idx == b_idx &&
+        patch->tok_slot >= 0 && patch->tok_slot < TB) {
+      patch_wide_resid_rms_matched_f32_kernel<<<1, 256, 0, compute_stream_>>>(
+          d_streams_, patch->d_unit_vec, patch->tok_slot, H, num_res, patch->scale, patch->blend);
+    }
+
     // Live Affect Lab 3-stream Wide Residual steering hook (0% overhead when inactive!)
     if (has_active_steering_ && steer_block_active_[static_cast<std::size_t>(b_idx)]) {
       const dim3 sgrid((H + 255) / 256, TB);
@@ -1312,16 +1379,17 @@ void NemoChonkRuntime::forward_batch_tokens(
           d_streams_, spine_.wide_readout_logit(), d_extract_buf_, TB - 1, 0, H, num_res);
     }
 
-    // Live 4-depth ITAP / Xenobrane tap capture (Blocks 9, 19, 29, 39)
+    // Live multi-depth ITAP / Xenobrane tap capture (default 8-layer full-model stack, up to 40 blocks)
     if (capture_live_taps || capture_extract_all_taps) {
-      for (int ti = 0; ti < 4; ++ti) {
-        if (b_idx == tap_blocks_[ti]) {
+      const int n_live = static_cast<int>(tap_blocks_.size());
+      for (int ti = 0; ti < n_live; ++ti) {
+        if (b_idx == tap_blocks_[static_cast<std::size_t>(ti)]) {
           if (capture_live_taps) {
             const dim3 tgrid((H + 255) / 256, TB);
             capture_wide_resid_tap_bf16_kernel<<<tgrid, 256, 0, compute_stream_>>>(
-                d_streams_, spine_.wide_readout_logit(), d_tap_buf_, ti, H, num_res);
+                d_streams_, spine_.wide_readout_logit(), d_tap_buf_, ti, n_live, H, num_res);
           }
-          if (capture_extract_all_taps) {
+          if (capture_extract_all_taps && static_cast<std::size_t>(ti) < extract_buf_slots_) {
             capture_wide_resid_extract_f32_kernel<<<(H + 255) / 256, 256, 0, compute_stream_>>>(
                 d_streams_, spine_.wide_readout_logit(), d_extract_buf_, TB - 1, ti, H, num_res);
           }
@@ -1802,6 +1870,170 @@ DecisionBatchResult NemoChonkRuntime::score_decision_batch(
   return res;
 }
 
+PeakDecodeResult NemoChonkRuntime::decode_patchscope(
+    const std::vector<std::int32_t>& prefix_ids,
+    std::int32_t placeholder_id,
+    const std::vector<std::int32_t>& suffix_ids,
+    const std::vector<float>& residual_vec,
+    int inject_block,
+    int max_new_tokens,
+    float patch_scale,
+    float patch_blend,
+    std::int32_t eos_id,
+    std::int32_t newline_id,
+    std::int32_t think_open_id) {
+  PeakDecodeResult res{};
+  const auto& c = manifest_.config;
+  const int H = c.dim;
+  const int V = c.vocab_size;
+  const int nb = static_cast<int>(spine_.blocks().size());
+  if (static_cast<int>(residual_vec.size()) != H || prefix_ids.empty() || max_new_tokens <= 0) {
+    return res;
+  }
+
+  LECHATON_CUDA_CHECK(cudaSetDevice(opts_.primary_device));
+  if (!d_patch_vec_) {
+    LECHATON_CUDA_CHECK(cudaMalloc(&d_patch_vec_, static_cast<std::size_t>(H) * sizeof(float)));
+  }
+
+  // Normalize residual vector to exact unit-RMS so per-stream RMS matching stays exact
+  std::vector<float> unit_v(static_cast<std::size_t>(H), 0.0f);
+  double sq = 0.0;
+  for (int i = 0; i < H; ++i) {
+    const float v = std::isfinite(residual_vec[static_cast<std::size_t>(i)]) ? residual_vec[static_cast<std::size_t>(i)] : 0.0f;
+    unit_v[static_cast<std::size_t>(i)] = v;
+    sq += static_cast<double>(v) * static_cast<double>(v);
+  }
+  const float rms = std::sqrt(static_cast<float>(sq / static_cast<double>(H)) + 1e-8f);
+  const float inv_rms = 1.0f / rms;
+  for (int i = 0; i < H; ++i) unit_v[static_cast<std::size_t>(i)] *= inv_rms;
+  LECHATON_CUDA_CHECK(cudaMemcpyAsync(
+      d_patch_vec_, unit_v.data(), static_cast<std::size_t>(H) * sizeof(float),
+      cudaMemcpyHostToDevice, compute_stream_));
+
+  // RAII guard: suppress live ITAP taps & Affect Lab steering during Patchscopes decoding
+  struct ProbeGuard {
+    bool& steer;
+    bool& sup_tap;
+    bool prev_steer;
+    bool prev_tap;
+    ProbeGuard(bool& s, bool& t) : steer(s), sup_tap(t), prev_steer(s), prev_tap(t) {
+      steer = false;
+      sup_tap = true;
+    }
+    ~ProbeGuard() {
+      steer = prev_steer;
+      sup_tap = prev_tap;
+    }
+  } guard(has_active_steering_, suppress_taps_);
+
+  const int P = static_cast<int>(prefix_ids.size());
+  const int S = static_cast<int>(suffix_ids.size());
+  const std::size_t total_needed =
+      static_cast<std::size_t>(P + 1 + S + max_new_tokens + 4);
+
+  const auto tp0 = std::chrono::steady_clock::now();
+  const bool exact_hit =
+      prefix_snap_valid_ && seq_len_ == P && prefix_snap_tokens_ == prefix_ids;
+  if (exact_hit) {
+    ensure_kv_capacity(total_needed);
+    res.reused_prefix = true;
+  } else {
+    reset_state();
+    ensure_kv_capacity(total_needed);
+    int pos = 0;
+    while (pos < P) {
+      const int tb = std::min(kMaxBatch, P - pos);
+      forward_batch_tokens(
+          prefix_ids.data() + pos, tb, nullptr, nullptr,
+          /*save_gdp_snaps=*/false, /*last_token_logits_only=*/true);
+      pos += tb;
+    }
+    save_decision_prefix_snap();
+    prefix_snap_tokens_ = prefix_ids;
+    prefix_snap_logits_.clear();
+    prefix_snap_valid_ = true;
+    prefix_snap_mtp_primed_ = false;
+    res.reused_prefix = false;
+  }
+  const auto tp1 = std::chrono::steady_clock::now();
+  res.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+  const auto td0 = std::chrono::steady_clock::now();
+  ResidualPatch patch{};
+  patch.block_idx = std::clamp(inject_block, -1, nb - 1);
+  patch.tok_slot = 0;
+  patch.d_unit_vec = d_patch_vec_;
+  patch.scale = std::clamp(patch_scale, 0.1f, 4.0f);
+  patch.blend = std::clamp(patch_blend, 0.05f, 1.0f);
+
+  const bool ban_think = (think_open_id >= 0 && think_open_id < V);
+  std::vector<float> logits(ban_think ? static_cast<std::size_t>(V) : 0);
+  auto pick_greedy = [&](std::int32_t gpu_argmax) -> std::int32_t {
+    if (!ban_think) return gpu_argmax;
+    logits[static_cast<std::size_t>(think_open_id)] = -1e30f;
+    int best = 0;
+    float best_v = logits[0];
+    for (int v = 1; v < V; ++v) {
+      if (logits[static_cast<std::size_t>(v)] > best_v) {
+        best_v = logits[static_cast<std::size_t>(v)];
+        best = v;
+      }
+    }
+    return best;
+  };
+
+  // 1. Run the single patched placeholder token
+  std::int32_t next_tok = eos_id;
+  forward_batch_tokens(
+      &placeholder_id, 1,
+      (S == 0 && ban_think) ? logits.data() : nullptr,
+      (S == 0 && !ban_think) ? &next_tok : nullptr,
+      /*save_gdp_snaps=*/false, /*last_token_logits_only=*/true,
+      /*capture_extract_block=*/-1, /*capture_extract_all_taps=*/false,
+      /*tap_cap=*/nullptr, &patch);
+  if (S == 0 && ban_think) next_tok = pick_greedy(next_tok);
+
+  // 2. Run suffix tokens after the patched token
+  int spos = 0;
+  while (spos < S) {
+    const int tb = std::min(kMaxBatch, S - spos);
+    const bool is_last = (spos + tb == S);
+    forward_batch_tokens(
+        suffix_ids.data() + spos, tb,
+        (is_last && ban_think) ? logits.data() : nullptr,
+        (is_last && !ban_think) ? &next_tok : nullptr,
+        /*save_gdp_snaps=*/false, /*last_token_logits_only=*/true);
+    spos += tb;
+  }
+  if (S > 0 && ban_think) next_tok = pick_greedy(next_tok);
+
+  // 3. Greedy short concept phrase decode (stops on EOS or newline)
+  res.token_ids.reserve(static_cast<std::size_t>(max_new_tokens));
+  for (int step = 0; step < max_new_tokens; ++step) {
+    if (next_tok == eos_id || (newline_id >= 0 && next_tok == newline_id && !res.token_ids.empty())) {
+      break;
+    }
+    res.token_ids.push_back(next_tok);
+    if (step + 1 >= max_new_tokens) break;
+    std::int32_t arg = eos_id;
+    forward_batch_tokens(
+        &next_tok, 1,
+        ban_think ? logits.data() : nullptr,
+        ban_think ? nullptr : &arg,
+        /*save_gdp_snaps=*/false, /*last_token_logits_only=*/true);
+    next_tok = pick_greedy(arg);
+  }
+
+  // Restore cached SelfIE prefix state so the next hover peak decode hits prefix cache in <1 ms!
+  restore_decision_prefix_snap();
+  seq_len_ = P;
+
+  const auto td1 = std::chrono::steady_clock::now();
+  res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+  return res;
+}
+
 std::vector<std::int32_t> NemoChonkRuntime::generate(
     const std::vector<std::int32_t>& prompt_ids,
     int max_new_tokens,
@@ -1869,7 +2101,8 @@ std::vector<std::int32_t> NemoChonkRuntime::generate(
     const auto& cs = cache_->stats();
     const double tot = std::max<double>(1.0, static_cast<double>(cs.total_requests));
     const float l1_pct = static_cast<float>(100.0 * cs.l1_hits / tot);
-    const __nv_bfloat16* ptr = d_tap_buf_ + static_cast<std::size_t>(slot) * 4ULL * static_cast<std::size_t>(H);
+    const __nv_bfloat16* ptr =
+        d_tap_buf_ + static_cast<std::size_t>(slot) * tap_blocks_.size() * static_cast<std::size_t>(H);
     tap_streamer_->emit_device(
         ptr, compute_stream_, phase, tok_id, pos, spec_acc, spec_w,
         pack_tap_meta(sampling.temperature, in_thinking, l1_pct));

@@ -35,25 +35,44 @@ from scipy.linalg import orthogonal_procrustes
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MODEL = REPO_ROOT / "models" / "NemoChonk-Nano-95B-A7B-Preview"
-DEFAULT_ATLAS_NPZ = Path(
-    os.environ.get(
-        "XENOBRANE_ATLAS_NPZ",
-        str(Path.home() / "Code" / "Xenobrane" / "data" / "xenobrane_6fam_1000_atlas_72.npz"),
+XENO_ROOT = Path.home() / "Code" / "Xenobrane"
+DEFAULT_ATLAS_CANDIDATES = [
+    XENO_ROOT / "cache" / "analysis" / "platos_key" / "fhk_xenobrane_10000_atlas.npz",
+    XENO_ROOT / "data" / "fhk_xenobrane_10000_atlas.npz",
+    XENO_ROOT / "cache" / "analysis" / "platos_key" / "fhk_xenobrane_1000_atlas.npz",
+    XENO_ROOT / "data" / "xenobrane_6fam_1000_atlas_72.npz",
+    XENO_ROOT / "data" / "xenosystem_1000_atlas_72.npz",
+]
+DEFAULT_CONCEPTS_CANDIDATES = [
+    XENO_ROOT / "data" / "probes" / "full_human_knowledge_10000.json",
+    XENO_ROOT / "data" / "probes" / "full_human_knowledge_1000.json",
+    XENO_ROOT / "data" / "probes" / "xenosystem_1000_concepts.json",
+]
+
+
+def _pick_default_atlas_and_concepts() -> tuple[Path, Path, Path]:
+    if "XENOBRANE_ATLAS_NPZ" in os.environ and "XENOBRANE_CONCEPTS_JSON" in os.environ:
+        a = Path(os.environ["XENOBRANE_ATLAS_NPZ"])
+        c = Path(os.environ["XENOBRANE_CONCEPTS_JSON"])
+        out_name = "nemochonk-nano-95b-fhk-10k-xenobrane.bin" if "10000" in a.name else "nemochonk-nano-95b-fhk-xenobrane.bin"
+        return a, c, REPO_ROOT / "results" / "xenobrane" / out_name
+    if DEFAULT_ATLAS_CANDIDATES[0].exists() and DEFAULT_CONCEPTS_CANDIDATES[0].exists():
+        return DEFAULT_ATLAS_CANDIDATES[0], DEFAULT_CONCEPTS_CANDIDATES[0], REPO_ROOT / "results" / "xenobrane" / "nemochonk-nano-95b-fhk-10k-xenobrane.bin"
+    if DEFAULT_ATLAS_CANDIDATES[1].exists() and DEFAULT_CONCEPTS_CANDIDATES[0].exists():
+        return DEFAULT_ATLAS_CANDIDATES[1], DEFAULT_CONCEPTS_CANDIDATES[0], REPO_ROOT / "results" / "xenobrane" / "nemochonk-nano-95b-fhk-10k-xenobrane.bin"
+    if DEFAULT_ATLAS_CANDIDATES[2].exists() and DEFAULT_CONCEPTS_CANDIDATES[1].exists():
+        return DEFAULT_ATLAS_CANDIDATES[2], DEFAULT_CONCEPTS_CANDIDATES[1], REPO_ROOT / "results" / "xenobrane" / "nemochonk-nano-95b-fhk-xenobrane.bin"
+    return (
+        Path(os.environ.get("XENOBRANE_ATLAS_NPZ", str(DEFAULT_ATLAS_CANDIDATES[3]))),
+        Path(os.environ.get("XENOBRANE_CONCEPTS_JSON", str(DEFAULT_CONCEPTS_CANDIDATES[2]))),
+        REPO_ROOT / "results" / "xenobrane" / "nemochonk-nano-95b-xenobrane.bin",
     )
-)
+
+
+DEFAULT_ATLAS_NPZ, DEFAULT_CONCEPTS_JSON, DEFAULT_OUT = _pick_default_atlas_and_concepts()
 DEFAULT_ATLAS_FALLBACK = Path(
-    os.environ.get(
-        "XENOBRANE_ATLAS_FALLBACK",
-        str(Path.home() / "Code" / "Xenobrane" / "data" / "xenosystem_1000_atlas_72.npz"),
-    )
+    os.environ.get("XENOBRANE_ATLAS_FALLBACK", str(DEFAULT_ATLAS_CANDIDATES[-1]))
 )
-DEFAULT_CONCEPTS_JSON = Path(
-    os.environ.get(
-        "XENOBRANE_CONCEPTS_JSON",
-        str(Path.home() / "Code" / "Xenobrane" / "data" / "probes" / "xenosystem_1000_concepts.json"),
-    )
-)
-DEFAULT_OUT = REPO_ROOT / "results" / "xenobrane" / "nemochonk-nano-95b-xenobrane.bin"
 
 
 def unit_rows(H: np.ndarray) -> np.ndarray:
@@ -74,18 +93,24 @@ def vecs_to_lonlat(U: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def fit_platos_key_linear(H_src: np.ndarray, Z_tgt: np.ndarray, k_dim: int = 64):
-    """Exact closed-form Plato's Key linear operator R^D -> R^k_dim via thin SVD + Procrustes."""
+    """Exact closed-form Plato's Key linear operator R^D -> R^k_dim via primal/dual thin SVD + Procrustes."""
     X = unit_rows(H_src)
     mu_x = X.mean(axis=0, keepdims=True)
     Xc = X - mu_x
-    n_samples = Xc.shape[0]
-    eff_k = min(k_dim, n_samples - 1, Xc.shape[1])
+    n_samples, feat_dim = Xc.shape
+    eff_k = min(k_dim, n_samples - 1, feat_dim)
 
-    evals, evecs = np.linalg.eigh(Xc @ Xc.T)
-    top_e = np.maximum(evals[-eff_k:][::-1], 1e-10)
-    top_u = evecs[:, -eff_k:][:, ::-1]
-    S = np.sqrt(top_e)
-    V_k = (Xc.T @ top_u) / S[None, :]  # [D, eff_k]
+    if n_samples > feat_dim:
+        # Primal covariance path (fast when N = 10,000 > H = 3,072)
+        evals, evecs = np.linalg.eigh(Xc.T @ Xc)
+        V_k = evecs[:, -eff_k:][:, ::-1]  # [D, eff_k]
+    else:
+        # Dual Gram path (fast when N <= H)
+        evals, evecs = np.linalg.eigh(Xc @ Xc.T)
+        top_e = np.maximum(evals[-eff_k:][::-1], 1e-10)
+        top_u = evecs[:, -eff_k:][:, ::-1]
+        S = np.sqrt(top_e)
+        V_k = (Xc.T @ top_u) / S[None, :]  # [D, eff_k]
 
     Z_src = Xc @ V_k
     Zt = Z_tgt[:, :eff_k].astype(np.float64)
@@ -94,11 +119,26 @@ def fit_platos_key_linear(H_src: np.ndarray, Z_tgt: np.ndarray, k_dim: int = 64)
     R, _ = orthogonal_procrustes(Z_src, Zt_c)
     W_eff = V_k @ R  # [D, eff_k]
 
-    W_pk = np.zeros((Xc.shape[1], k_dim), dtype=np.float64)
+    W_pk = np.zeros((feat_dim, k_dim), dtype=np.float64)
     mu_t_full = np.zeros((k_dim,), dtype=np.float64)
     W_pk[:, :eff_k] = W_eff
     mu_t_full[:eff_k] = mu_t[0]
     return mu_x[0], W_pk, mu_t_full
+
+
+def query_server_tap_blocks(server_url: str) -> tuple[list[int] | None, int]:
+    """Query /v1/health to match the live server's exact ITAP tap_blocks (e.g. 8-layer full-model stack)."""
+    try:
+        url = server_url.rstrip("/") + "/v1/health"
+        with urllib.request.urlopen(url, timeout=10) as resp:
+            obj = json.loads(resp.read().decode("utf-8"))
+        n_layers = int(obj.get("model_layers", 40))
+        tb = obj.get("tap_blocks")
+        if isinstance(tb, list) and len(tb) >= 1:
+            return [int(x) for x in tb], n_layers
+        return None, n_layers
+    except Exception:
+        return None, 40
 
 
 def extract_live_from_server(
@@ -113,7 +153,7 @@ def extract_live_from_server(
     url = server_url.rstrip("/") + "/v1/xenobrane/extract"
     n = len(prompts)
     chunks: list[np.ndarray] = []
-    tap_blocks = list(blocks) if blocks else [9, 19, 29, 39]
+    tap_blocks = list(blocks) if blocks else [4, 9, 14, 19, 24, 29, 34, 39]
     for a in range(0, n, batch_size):
         b = min(n, a + batch_size)
         body = {"prompts": prompts[a:b], "pool": pool, "readout": readout}
@@ -232,14 +272,48 @@ def main() -> None:
     U_glob = unit_rows((Z_xeno[:, :3] - mu_g) / sd_g)
     lon_g, lat_g = vecs_to_lonlat(U_glob)
 
-    # Canopy height = Xenobrane internal density / consensus strength
-    S_xx = U_xeno64.astype(np.float64) @ U_xeno64.astype(np.float64).T
-    np.fill_diagonal(S_xx, -2.0)
-    top15_sim = np.sort(S_xx, axis=1)[:, -15:].mean(axis=1)
-    canopy_h = ((top15_sim - top15_sim.min()) / (top15_sim.max() - top15_sim.min() + 1e-8)).astype(np.float32)
+    # Chunked exact frozen Xenobrane continent canopy density (scales effortlessly to C = 10,000+)
+    top_k = min(25, max(1, C - 1))
+    top_sim = np.empty((C,), dtype=np.float64)
+    for a in range(0, C, 1000):
+        b = min(C, a + 1000)
+        S_blk = U_xeno64[a:b] @ U_xeno64.T
+        for r in range(b - a):
+            S_blk[r, a + r] = -2.0
+        top_sim[a:b] = np.partition(S_blk, -top_k, axis=1)[:, -top_k:].mean(axis=1)
+    canopy_h = ((top_sim - top_sim.min()) / (top_sim.max() - top_sim.min() + 1e-8)).astype(np.float32)
+
+    # 20-Domain continent centroids & palette metadata
+    dom_palette = [
+        "#38bdf8", "#a78bfa", "#fb7185", "#fbbf24", "#34d399",
+        "#22d3ee", "#f472b6", "#fb923c", "#60a5fa", "#c084fc",
+        "#f87171", "#facc15", "#4ade80", "#2dd4bf", "#818cf8",
+        "#e879f9", "#fda4af", "#fde047", "#67e8f9", "#86efac",
+    ]
+    dom_order, dom_colors, dom_seen = [], [], {}
+    for c in concepts:
+        dname = c["domain"]
+        if dname not in dom_seen:
+            di = len(dom_order)
+            dom_seen[dname] = di
+            dom_order.append(dname)
+            dom_colors.append(c.get("color", dom_palette[di % len(dom_palette)]))
+    dom_idx_arr = np.array([dom_seen[c["domain"]] for c in concepts], dtype=np.int32)
+    dom_centers = []
+    for di, dname in enumerate(dom_order):
+        idx = np.where(dom_idx_arr == di)[0]
+        u_mean = unit_rows(U_glob[idx].mean(axis=0, keepdims=True))
+        lo_c, la_c = vecs_to_lonlat(u_mean)
+        dom_centers.append({
+            "n": dname[:32],
+            "c": dom_colors[di],
+            "lon": round(float(lo_c[0]), 4),
+            "lat": round(float(la_c[0]), 4),
+        })
 
     all_prompts = [c["prompt"] for c in concepts]
     is_live_fit = False
+    n_model_layers = 40
     if args.server_url and not args.bootstrap:
         n_fit = max(64, min(C, int(args.max_concepts)))
         if n_fit < C:
@@ -247,8 +321,14 @@ def main() -> None:
         else:
             sel_idx = np.arange(C, dtype=int)
         sel_prompts = [all_prompts[i] for i in sel_idx]
-        sel_blocks = [int(x.strip()) for x in args.blocks.split(",") if x.strip()] if args.blocks else None
-        log(f"Running LIVE NemoChonk-95B Plato's Key calibration ({len(sel_prompts)} concepts, pool={args.pool}) via {args.server_url}...")
+        if args.blocks:
+            if args.blocks.strip().lower() == "all":
+                sel_blocks = list(range(40))
+            else:
+                sel_blocks = [int(x.strip()) for x in args.blocks.split(",") if x.strip()]
+        else:
+            sel_blocks, n_model_layers = query_server_tap_blocks(args.server_url)
+        log(f"Running LIVE NemoChonk-95B Plato's Key calibration ({len(sel_prompts)} concepts, pool={args.pool}, blocks={sel_blocks}) via {args.server_url}...")
         H_taps, tap_blocks = extract_live_from_server(
             args.server_url, sel_prompts, args.batch_size, log,
             pool=args.pool, blocks=sel_blocks, readout=args.readout,
@@ -280,6 +360,7 @@ def main() -> None:
         probe_cos[d] = cos_val
         log(f"  Depth D{d} (Block {tap_blocks[d]:2d}): probe alignment cos = {cos_val:+.4f}")
 
+    tap_labels = [f"B{tap_blocks[d]}/{n_model_layers}" for d in range(num_taps)]
     c_meta = [
         {
             "n": c["name"].split(":")[0][:32],
@@ -293,6 +374,8 @@ def main() -> None:
         {
             "fam_tag": f"{n_fam}-Family Frontier Xenobrane ({fam_str})",
             "mode": mode_str,
+            "tap_labels": tap_labels,
+            "domains": dom_centers,
             "concepts": c_meta,
         },
         ensure_ascii=False,

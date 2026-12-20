@@ -72,6 +72,56 @@ std::uint16_t f32_to_f16_bits(float f) noexcept {
   return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10) | (mant >> 13));
 }
 
+float f16_bits_to_f32(std::uint16_t h) noexcept {
+  const std::uint32_t sign = (static_cast<std::uint32_t>(h & 0x8000u)) << 16;
+  const std::uint32_t exp = (h >> 10) & 0x1Fu;
+  const std::uint32_t mant = h & 0x03FFu;
+  std::uint32_t bits = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      float f = std::ldexp(static_cast<float>(mant), -24);
+      return (sign != 0) ? -f : f;
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7F800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(float));
+  return out;
+}
+
+std::vector<std::uint8_t> base64_decode(const std::string& in) {
+  static constexpr int kDec[256] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+  };
+  std::vector<std::uint8_t> out;
+  out.reserve((in.size() * 3) / 4);
+  int val = 0, valb = -8;
+  for (unsigned char c : in) {
+    if (c == '=') break;
+    const int d = kDec[c];
+    if (d < 0) continue;
+    val = (val << 6) | d;
+    valb += 6;
+    if (valb >= 0) {
+      out.push_back(static_cast<std::uint8_t>((val >> valb) & 0xFF));
+      valb -= 8;
+    }
+  }
+  return out;
+}
+
 // ── Always-On Live Output Monitor Hub (SSE /v1/live + /v1/live/snapshot) ─────────────────────────
 class LiveOutputHub {
  public:
@@ -492,6 +542,7 @@ void print_usage() {
             << "  --l2-gb <G>           Override L2 pinned RAM expert pool size in GiB (0=auto)\n"
             << "  --sticky-bias <B>     Optional cache-aware routing bias (default 0.0)\n"
             << "  --tap-socket <path>   AF_UNIX SOCK_DGRAM ITAP/ITOK socket (default /tmp/lechaton-taps.sock)\n"
+            << "  --tap-blocks <list>   Comma-separated block indices or 'all' (default 8-layer: 4,9,14,19,24,29,34,39)\n"
             << "  --vectors-dir <dir>   Affect Lab steering JSON directory (default results/steering)\n"
             << "  --start-unloaded      Start in 0 B VRAM standby\n"
             << "  --auto-load / --no-auto-load\n"
@@ -540,6 +591,22 @@ int main(int argc, char** argv) {
           static_cast<std::size_t>(std::stod(argv[++i]) * 1024.0 * 1024.0 * 1024.0);
     else if (a == "--sticky-bias" && i + 1 < argc) st.ropts.sticky_bias = std::stof(argv[++i]);
     else if (a == "--tap-socket" && i + 1 < argc) st.ropts.tap_socket = argv[++i];
+    else if (a == "--tap-blocks" && i + 1 < argc) {
+      const std::string spec = argv[++i];
+      st.ropts.tap_blocks.clear();
+      if (spec == "all" || spec == "ALL") {
+        for (int b = 0; b < 40; ++b) st.ropts.tap_blocks.push_back(b);
+      } else {
+        std::size_t pos = 0;
+        while (pos < spec.size()) {
+          std::size_t comma = spec.find(',', pos);
+          const std::string tok = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+          if (!tok.empty()) st.ropts.tap_blocks.push_back(std::stoi(tok));
+          if (comma == std::string::npos) break;
+          pos = comma + 1;
+        }
+      }
+    }
     else if (a == "--no-tap") st.ropts.tap_socket.clear();
     else if (a == "--vectors-dir" && i + 1 < argc) st.vectors_dir = argv[++i];
     else if (a == "--start-unloaded") start_unloaded = true;
@@ -595,11 +662,13 @@ int main(int argc, char** argv) {
         {"model_streams", 3},
         {"hidden_dim", 3072},
         {"tap_socket", st.ropts.tap_socket},
+        {"tap_blocks", st.ropts.tap_blocks.empty() ? std::vector<int>{4, 9, 14, 19, 24, 29, 34, 39} : st.ropts.tap_blocks},
     };
     if (st.mu.try_lock()) {
       if (st.runtime) {
         j["l1_slots"] = st.runtime->cache().stats().l1_slots;
         j["l2_slots"] = st.runtime->cache().stats().l2_slots;
+        j["tap_blocks"] = st.runtime->tap_blocks();
         j["max_ctx"] = st.ropts.max_ctx;
         j["kv_cap"] = st.runtime->kv_capacity();
         j["active_steering"] = st.runtime->active_steering_count();
@@ -932,7 +1001,7 @@ int main(int argc, char** argv) {
       }
 
       const bool add_bos = body.value("add_bos", true);
-      std::vector<int> req_blocks = {9, 19, 29, 39};
+      std::vector<int> req_blocks;
       if (body.contains("blocks") && body["blocks"].is_array() && !body["blocks"].empty()) {
         req_blocks = body["blocks"].get<std::vector<int>>();
       } else if (body.contains("layers") && body["layers"].is_array() && !body["layers"].empty()) {
@@ -946,6 +1015,9 @@ int main(int argc, char** argv) {
         res.set_content(json({{"error", "model is unloaded; POST /v1/load first"}}).dump(),
                         "application/json");
         return;
+      }
+      if (req_blocks.empty()) {
+        req_blocks = st.runtime->tap_blocks();
       }
 
       const int nb = static_cast<int>(st.runtime->spine().blocks().size());
@@ -980,6 +1052,145 @@ int main(int argc, char** argv) {
     } catch (const std::exception& ex) {
       res.status = 400;
       res.set_content(json({{"error", ex.what()}}).dump(), "application/json");
+    }
+  });
+
+  // ── Patchscopes / SelfIE Live Peak Concept Decoder (`POST /v1/xenobrane/decode_peak`) ────────
+  // Injects a live residual vector [H] (unit-RMS matched per wide stream) at a placeholder token
+  // inside a cached few-shot SelfIE prompt so the model itself verbalizes the exact active concept!
+  // Uses `try_to_lock` by default so hover queries NEVER block active chat generation!
+  svr.Post("/v1/xenobrane/decode_peak", [&](const httplib::Request& req, httplib::Response& res) {
+    try {
+      const auto body = json::parse(req.body);
+      const bool wait_lock = body.value("wait", false);
+      const int inject_block = body.value("inject_block", 8);
+      const int max_tokens = std::clamp(body.value("max_tokens", 8), 2, 24);
+      const float patch_scale = body.value("patch_scale", 1.0f);
+      const float patch_blend = body.value("patch_blend", 1.0f);
+      const std::string style = body.value("style", std::string("identity"));
+
+      std::unique_lock<std::mutex> lk(st.mu, std::defer_lock);
+      if (wait_lock) {
+        lk.lock();
+      } else if (!lk.try_lock()) {
+        res.set_content(json({{"ok", false}, {"busy", true}}).dump(), "application/json");
+        return;
+      }
+      if (!st.runtime || !st.tokenizer) {
+        res.status = 503;
+        res.set_content(json({{"ok", false}, {"error", "model is unloaded"}}).dump(), "application/json");
+        return;
+      }
+
+      const int H = st.runtime->config().dim;
+      std::vector<float> vec;
+      if (body.contains("vec_f16_b64") && body["vec_f16_b64"].is_string()) {
+        const auto bytes = base64_decode(body["vec_f16_b64"].get<std::string>());
+        if (bytes.size() != static_cast<std::size_t>(H) * sizeof(std::uint16_t)) {
+          res.status = 400;
+          res.set_content(json({{"ok", false}, {"error", "vec_f16_b64 length mismatch"}}).dump(),
+                          "application/json");
+          return;
+        }
+        vec.resize(static_cast<std::size_t>(H));
+        for (int i = 0; i < H; ++i) {
+          std::uint16_t bits = 0;
+          std::memcpy(&bits, bytes.data() + static_cast<std::size_t>(i) * 2, 2);
+          vec[static_cast<std::size_t>(i)] = f16_bits_to_f32(bits);
+        }
+      } else if (body.contains("vec_f32") && body["vec_f32"].is_array()) {
+        vec = body["vec_f32"].get<std::vector<float>>();
+        if (static_cast<int>(vec.size()) != H) {
+          res.status = 400;
+          res.set_content(json({{"ok", false}, {"error", "vec_f32 length mismatch"}}).dump(),
+                          "application/json");
+          return;
+        }
+      } else {
+        res.status = 400;
+        res.set_content(json({{"ok", false}, {"error", "vec_f16_b64 or vec_f32 is required"}}).dump(),
+                        "application/json");
+        return;
+      }
+
+      const auto& tok = *st.tokenizer;
+      // Construct SelfIE / Patchscopes few-shot prompt cleanly split around single placeholder token `X`
+      std::string prefix_txt, suffix_txt;
+      bool use_chat_wrap = false;
+      if (style == "chat") {
+        use_chat_wrap = true;
+        prefix_txt =
+            "Name the exact concept, topic, or thought represented by the token inside brackets in 2 to 6 words. Output ONLY the short label.\n"
+            "[cat] -> Domestic feline\n"
+            "[photosynthesis] -> Plant light energy conversion\n"
+            "[gravity] -> Gravitational attraction of mass\n"
+            "[";
+        suffix_txt = "] ->";
+      } else {
+        // Classic raw Patchscopes identity/concept completion (few-shot, zero chat-wrapper drift!)
+        prefix_txt =
+            "cat -> Domestic feline\n"
+            "photosynthesis -> Plant light energy conversion\n"
+            "Westphalia -> Early modern European sovereignty\n"
+            "qualia -> Subjective conscious experience\n";
+        suffix_txt = " ->";
+      }
+
+      std::vector<std::int32_t> prefix_ids;
+      std::vector<std::int32_t> suffix_ids;
+      if (use_chat_wrap) {
+        prefix_ids.push_back(tok.bos_id());
+        prefix_ids.push_back(tok.inst_start_id());
+        auto p = tok.encode(prefix_txt, /*add_bos=*/false, /*add_eos=*/false, /*allow_special=*/false);
+        prefix_ids.insert(prefix_ids.end(), p.begin(), p.end());
+        auto s = tok.encode(suffix_txt, /*add_bos=*/false, /*add_eos=*/false, /*allow_special=*/false);
+        suffix_ids.insert(suffix_ids.end(), s.begin(), s.end());
+        suffix_ids.push_back(tok.inst_end_id());
+        if (tok.think_start_id() >= 0 && tok.think_end_id() >= 0) {
+          suffix_ids.push_back(tok.think_start_id());
+          suffix_ids.push_back(tok.think_end_id());
+        }
+      } else {
+        prefix_ids = tok.encode(prefix_txt, /*add_bos=*/true, /*add_eos=*/false, /*allow_special=*/false);
+        suffix_ids = tok.encode(suffix_txt, /*add_bos=*/false, /*add_eos=*/false, /*allow_special=*/false);
+      }
+
+      auto ph_toks = tok.encode("X", /*add_bos=*/false, /*add_eos=*/false, /*allow_special=*/false);
+      const std::int32_t placeholder_id = ph_toks.empty() ? 1 : ph_toks[0];
+      auto nl_toks = tok.encode("\n", /*add_bos=*/false, /*add_eos=*/false, /*allow_special=*/false);
+      const std::int32_t nl_id = nl_toks.empty() ? -1 : nl_toks[0];
+
+      const auto dec = st.runtime->decode_patchscope(
+          prefix_ids, placeholder_id, suffix_ids, vec,
+          inject_block, max_tokens, patch_scale, patch_blend,
+          tok.eos_id(), nl_id, tok.think_start_id());
+
+      std::string raw_txt = tok.decode(dec.token_ids, /*skip_special_tokens=*/true);
+      std::string clean = raw_txt;
+      // Truncate at first newline or arrow artifact and trim leading/trailing whitespace & quotes
+      if (const auto p_nl = clean.find('\n'); p_nl != std::string::npos) clean.resize(p_nl);
+      if (const auto p_ar = clean.find("->"); p_ar != std::string::npos && p_ar > 0) clean.resize(p_ar);
+      auto is_trim = [](unsigned char ch) {
+        return ch == ' ' || ch == '\t' || ch == '\r' || ch == '"' || ch == '\'' || ch == '`';
+      };
+      while (!clean.empty() && is_trim(static_cast<unsigned char>(clean.front()))) clean.erase(clean.begin());
+      while (!clean.empty() && (is_trim(static_cast<unsigned char>(clean.back())) || clean.back() == '.')) clean.pop_back();
+
+      json out = {
+          {"ok", true},
+          {"concept", clean},
+          {"raw", raw_txt},
+          {"inject_block", inject_block},
+          {"patch_scale", patch_scale},
+          {"style", style},
+          {"prefill_ms", dec.prefill_ms},
+          {"decode_ms", dec.decode_ms},
+          {"reused_prefix", dec.reused_prefix},
+      };
+      res.set_content(out.dump(), "application/json");
+    } catch (const std::exception& ex) {
+      res.status = 400;
+      res.set_content(json({{"ok", false}, {"error", ex.what()}}).dump(), "application/json");
     }
   });
 

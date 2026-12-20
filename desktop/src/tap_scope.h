@@ -124,8 +124,9 @@ signals:
     void telemetryChanged();
 
     // Emitted synchronously on every live ITAP packet for XenobraneFlightItem!
-    void xenobraneTapReady(const std::vector<float> &taps4xH, int hiddenDim, int tokenId,
-                           const QString &tokText, int pos, bool inThinking, bool isPrefill);
+    void xenobraneTapReady(const std::vector<float> &tapsNxH, int numTaps, int hiddenDim,
+                           int tokenId, const QString &tokText, int pos,
+                           bool inThinking, bool isPrefill);
 
 protected:
     void mousePressEvent(QMouseEvent *event) override;
@@ -191,9 +192,16 @@ private:
 
     std::deque<Sample> m_samples;
     std::vector<float> m_prevFinal;
+    std::vector<std::uint8_t> m_recvBuf;
+    std::vector<float> m_trigCos;
+    std::vector<float> m_trigSin;
+    std::vector<float> m_trigCos3;
     std::array<float, 64> m_spectrum{};
     std::array<float, 64> m_spectrumPeak{};
 
+    bool m_inBurst = false;
+    bool m_telemetryDirty = false;
+    bool m_traceDirty = false;
     bool m_dirty = false;
     bool m_dragging = false;
     QPointF m_lastMouse;

@@ -37,7 +37,7 @@ ApplicationWindow {
 
     readonly property bool anyFieldFocused:
         promptField.activeFocus || portField.activeFocus ||
-        affectLabTab.hasFieldFocus || spaceTab.hasFieldFocus
+        xenoTab.hasFieldFocus || affectLabTab.hasFieldFocus || spaceTab.hasFieldFocus
 
     Timer {
         id: copyTimer

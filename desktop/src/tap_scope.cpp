@@ -287,7 +287,15 @@ TapScopeItem::TapScopeItem(QQuickItem *parent) : QQuickPaintedItem(parent) {
                 bindSocket();
             }
         }
-        if (m_dirty || !m_samples.empty()) {
+        if (m_telemetryDirty) {
+            m_telemetryDirty = false;
+            emit telemetryChanged();
+        }
+        if (m_traceDirty) {
+            m_traceDirty = false;
+            emit traceChanged();
+        }
+        if (isVisible() && (m_dirty || !m_samples.empty())) {
             m_dirty = false;
             update();
         }
@@ -461,18 +469,28 @@ void TapScopeItem::closeSocket() {
 
 void TapScopeItem::onSocketReadable() {
     if (m_fd < 0) return;
-    std::vector<std::uint8_t> buf(131072);
+    if (m_recvBuf.size() < 524288) m_recvBuf.resize(524288);
+    m_inBurst = true;
     int burst = 0;
-    while (burst++ < 64) {
-        const ssize_t n = ::recv(m_fd, buf.data(), buf.size(), MSG_DONTWAIT);
+    while (burst++ < 32) {
+        const ssize_t n = ::recv(m_fd, m_recvBuf.data(), m_recvBuf.size(), MSG_DONTWAIT);
         if (n < 4) break;
         std::uint32_t magic = 0;
-        std::memcpy(&magic, buf.data(), 4);
+        std::memcpy(&magic, m_recvBuf.data(), 4);
         if (magic == kTapMagic) {
-            handleItap(buf.data(), static_cast<std::size_t>(n));
+            handleItap(m_recvBuf.data(), static_cast<std::size_t>(n));
         } else if (magic == kTokMagic) {
-            handleItok(buf.data(), static_cast<std::size_t>(n));
+            handleItok(m_recvBuf.data(), static_cast<std::size_t>(n));
         }
+    }
+    m_inBurst = false;
+    if (m_traceDirty) {
+        m_traceDirty = false;
+        emit traceChanged();
+    }
+    if (m_telemetryDirty) {
+        m_telemetryDirty = false;
+        emit telemetryChanged();
     }
 }
 
@@ -500,7 +518,11 @@ void TapScopeItem::appendLiveToken(int tokenId, int pos, bool inThinking) {
     m_depthHistory.push_back(std::move(ds));
     while (m_depthHistory.size() > kMaxDepthHistory) m_depthHistory.pop_front();
     ++m_traceRevision;
-    emit traceChanged();
+    if (m_inBurst) {
+        m_traceDirty = true;
+    } else {
+        emit traceChanged();
+    }
 }
 
 void TapScopeItem::handleItok(const std::uint8_t *data, std::size_t len) {
@@ -762,10 +784,11 @@ void TapScopeItem::handleItap(const std::uint8_t *data, std::size_t len) {
     }
     if (hdr.phase == 1) m_lastDecodeUs = hdr.timestamp_us;
 
-    const int nTaps = std::min<int>(hdr.num_taps, 4);
+    const int nTapsAll = std::min<int>(hdr.num_taps, 40);
+    const int nTaps = std::min<int>(nTapsAll, 4);
     const int H = hdr.hidden_dim;
-    const std::size_t need = sizeof(TapHeaderV1) + static_cast<std::size_t>(nTaps) * H * 2;
-    if (nTaps <= 0 || H <= 0 || len < need) {
+    const std::size_t need = sizeof(TapHeaderV1) + static_cast<std::size_t>(nTapsAll) * H * 2;
+    if (nTapsAll <= 0 || H <= 0 || len < need) {
         emit telemetryChanged();
         return;
     }
@@ -774,20 +797,31 @@ void TapScopeItem::handleItap(const std::uint8_t *data, std::size_t len) {
     Sample s;
     s.pos = hdr.pos;
 
-    std::vector<float> taps4xH(static_cast<std::size_t>(4) * H, 0.f);
-    for (int d = 0; d < nTaps; ++d) {
+    std::vector<float> tapsNxH(static_cast<std::size_t>(nTapsAll) * H, 0.f);
+    std::vector<float> rmsAll(static_cast<std::size_t>(nTapsAll), 0.f);
+    for (int d = 0; d < nTapsAll; ++d) {
         double ss = 0.0;
         const std::uint16_t *row = raw + static_cast<std::size_t>(d) * H;
-        float *dst = taps4xH.data() + static_cast<std::size_t>(d) * H;
+        float *dst = tapsNxH.data() + static_cast<std::size_t>(d) * H;
         for (int i = 0; i < H; ++i) {
-            const float v = bf16_to_f32(row[i]);
+            const float rawV = bf16_to_f32(row[i]);
+            const float v = std::isfinite(rawV) ? rawV : 0.f;
             dst[i] = v;
             ss += static_cast<double>(v) * v;
         }
-        s.rms[static_cast<std::size_t>(d)] = static_cast<float>(std::sqrt(ss / static_cast<double>(H)));
+        rmsAll[static_cast<std::size_t>(d)] = static_cast<float>(std::sqrt(ss / static_cast<double>(H)));
     }
-    const float *curD0 = taps4xH.data();
-    const float *curD3 = taps4xH.data() + static_cast<std::size_t>(nTaps - 1) * H;
+    // Map arbitrary multi-layer streams cleanly onto the 4 quartile oscilloscope rows (exact [1,3,5,7] for 8-tap!)
+    auto quartileIdx = [&](int q) -> int {
+        if (nTapsAll <= 4) return std::clamp(q, 0, nTapsAll - 1);
+        if ((nTapsAll % 4) == 0) return std::clamp(((q + 1) * nTapsAll) / 4 - 1, 0, nTapsAll - 1);
+        return std::clamp(int(std::round(double(q) * double(nTapsAll - 1) / 3.0)), 0, nTapsAll - 1);
+    };
+    for (int q = 0; q < nTaps; ++q) {
+        s.rms[static_cast<std::size_t>(q)] = rmsAll[static_cast<std::size_t>(quartileIdx(q))];
+    }
+    const float *curD0 = tapsNxH.data() + static_cast<std::size_t>(quartileIdx(0)) * H;
+    const float *curD3 = tapsNxH.data() + static_cast<std::size_t>(nTapsAll - 1) * H;
 
     double dot03 = 0.0, n0 = 0.0, n3 = 0.0;
     for (int i = 0; i < H; ++i) {
@@ -827,12 +861,23 @@ void TapScopeItem::handleItap(const std::uint8_t *data, std::size_t len) {
             std::max(m_spectrumPeak[static_cast<std::size_t>(b)], m_spectrum[static_cast<std::size_t>(b)]);
     }
 
+    if (static_cast<int>(m_trigCos.size()) != H) {
+        m_trigCos.resize(static_cast<std::size_t>(H));
+        m_trigSin.resize(static_cast<std::size_t>(H));
+        m_trigCos3.resize(static_cast<std::size_t>(H));
+        for (int i = 0; i < H; ++i) {
+            const double th = (2.0 * 3.14159265358979323846 * i) / H;
+            m_trigCos[static_cast<std::size_t>(i)] = static_cast<float>(std::cos(th));
+            m_trigSin[static_cast<std::size_t>(i)] = static_cast<float>(std::sin(th));
+            m_trigCos3[static_cast<std::size_t>(i)] = static_cast<float>(std::cos(3.0 * th + 0.7));
+        }
+    }
     double px = 0.0, py = 0.0, pz = 0.0;
     for (int i = 0; i < H; ++i) {
-        const double th = (2.0 * 3.14159265358979323846 * i) / H;
-        px += curD3[i] * std::cos(th);
-        py += curD3[i] * std::sin(th);
-        pz += curD3[i] * std::cos(3.0 * th + 0.7);
+        const double v = curD3[i];
+        px += v * m_trigCos[static_cast<std::size_t>(i)];
+        py += v * m_trigSin[static_cast<std::size_t>(i)];
+        pz += v * m_trigCos3[static_cast<std::size_t>(i)];
     }
     const double pn = std::sqrt(px * px + py * py + pz * pz + 1e-12);
     const double rad = std::clamp(0.38 + 0.48 * std::tanh(s.drift * 1.4), 0.2, 0.92);
@@ -856,17 +901,32 @@ void TapScopeItem::handleItap(const std::uint8_t *data, std::size_t len) {
             appendLiveToken(hdr.token_id, hdr.pos, m_inThinking);
         }
         if (m_tapLens && nTaps >= 4 && H == m_tapLens->H) {
-            decodeTapLensAsync(raw, H, hdr.pos, hdr.token_id, m_inThinking);
+            if (nTapsAll == 4) {
+                decodeTapLensAsync(raw, H, hdr.pos, hdr.token_id, m_inThinking);
+            } else {
+                std::vector<std::uint16_t> raw4(static_cast<std::size_t>(4) * H);
+                for (int q = 0; q < 4; ++q) {
+                    const int srcIdx = quartileIdx(q);
+                    std::memcpy(raw4.data() + static_cast<std::size_t>(q) * H,
+                                raw + static_cast<std::size_t>(srcIdx) * H,
+                                static_cast<std::size_t>(H) * sizeof(std::uint16_t));
+                }
+                decodeTapLensAsync(raw4.data(), H, hdr.pos, hdr.token_id, m_inThinking);
+            }
         }
     }
 
-    // Forward full 4-depth FP32 residual packet live to Xenobrane Activation Flight!
-    if (nTaps >= 4) {
-        emit xenobraneTapReady(taps4xH, H, hdr.token_id, tokText, hdr.pos, m_inThinking, hdr.phase == 0);
+    // Forward full multi-depth FP32 residual packet live to Xenobrane Cortical Brane Stack!
+    if (nTapsAll >= 1) {
+        emit xenobraneTapReady(tapsNxH, nTapsAll, H, hdr.token_id, tokText, hdr.pos, m_inThinking, hdr.phase == 0);
     }
 
     m_dirty = true;
-    emit telemetryChanged();
+    if (m_inBurst) {
+        m_telemetryDirty = true;
+    } else {
+        emit telemetryChanged();
+    }
 }
 
 void TapScopeItem::mousePressEvent(QMouseEvent *event) {

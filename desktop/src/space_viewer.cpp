@@ -1099,7 +1099,7 @@ void SpaceViewerItem::mouseMoveEvent(QMouseEvent *event) {
         }
     } else {
         m_yaw += d.x() * 0.0085;
-        m_pitch = std::clamp(m_pitch + d.y() * 0.0075, -1.45, 1.45);
+        m_pitch = std::clamp(m_pitch - d.y() * 0.0075, -1.45, 1.45);
     }
     update();
     event->accept();

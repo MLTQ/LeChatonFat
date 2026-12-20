@@ -61,6 +61,7 @@ struct RuntimeOptions {
   int io_threads = 8;
   float sticky_bias = 0.0f;  // Optional cache-aware routing nudge (0.0 = 100% exact stock routing)
   std::string tap_socket;    // Optional AF_UNIX SOCK_DGRAM path for ITAP/ITOK live telemetry
+  std::vector<int> tap_blocks;  // Optional live ITAP block indices (empty => 8-layer full-model default)
   std::size_t vram_guard_bytes = 1536ULL * 1024 * 1024;   // Keep >= 1.5 GiB display VRAM free
   std::size_t ram_guard_bytes = 10ULL * 1024 * 1024 * 1024;  // Keep >= 10 GiB host RAM free
   std::size_t l1_vram_override_bytes = 0;  // 0 = auto from cudaMemGetInfo - guard
@@ -95,6 +96,22 @@ struct DecisionBatchResult {
   double prefix_ms = 0.0;
   double questions_ms = 0.0;
   bool cancelled = false;
+};
+
+// Single-token RMS-matched 3-stream Wide Residual injection for Patchscopes / SelfIE peak decoding.
+struct ResidualPatch {
+  int block_idx = 2;                 // Inject right AFTER this block (-1 = right after embed init, before block 0)
+  int tok_slot = 0;                  // Token index in TB [0..TB-1]
+  const float* d_unit_vec = nullptr; // [H] unit-RMS FP32 vector on GPU
+  float scale = 1.0f;                // Scale multiplier relative to target stream RMS
+  float blend = 1.0f;                // 1.0 = full replace; <1.0 = linear blend
+};
+
+struct PeakDecodeResult {
+  std::vector<std::int32_t> token_ids;
+  double prefill_ms = 0.0;
+  double decode_ms = 0.0;
+  bool reused_prefix = false;
 };
 
 // Full C++20/CUDA inference engine for Mistral 5 ("NemoChonk"):
@@ -140,7 +157,8 @@ class NemoChonkRuntime {
       float* host_logits_out, std::int32_t* host_argmax_out,
       bool save_gdp_snaps = false, bool last_token_logits_only = false,
       int capture_extract_block = -1, bool capture_extract_all_taps = false,
-      const BatchTapCapture* tap_cap = nullptr);
+      const BatchTapCapture* tap_cap = nullptr,
+      const ResidualPatch* patch = nullptr);
 
   // Prefill a prompt of `prompt_ids`, populating logits for the last token.
   void prefill(const std::vector<std::int32_t>& prompt_ids, float* host_last_logits);
@@ -162,7 +180,10 @@ class NemoChonkRuntime {
       TapPoolMode pool = TapPoolMode::Mean,
       TapReadoutMode readout = TapReadoutMode::Final);
 
-  // Extract all 4 Xenobrane depth taps [4 * H] FP32 (blocks 9, 19, 29, 39) for last prompt token.
+  // Active live ITAP tap block indices (default 8-layer full-model stack: 4,9,14,19,24,29,34,39)
+  const std::vector<int>& tap_blocks() const noexcept { return tap_blocks_; }
+
+  // Extract all live Xenobrane depth taps [num_taps * H] FP32 for last prompt token.
   std::vector<float> extract_taps_last_token(const std::vector<std::int32_t>& prompt_ids);
 
   // Extract full per-token trajectory [blocks.size() * prompt_ids.size() * H] BF16 (`uint16_t`),
@@ -180,6 +201,23 @@ class NemoChonkRuntime {
       const std::vector<DecisionQuestionTokens>& questions,
       bool reuse_prefix = true,
       const std::function<bool(int, int)>& on_progress = nullptr);
+
+  // Patchscopes / SelfIE live residual peak decoder:
+  // Injects `residual_vec` [H] (RMS-matched per wide stream) at `placeholder_id` after `inject_block`
+  // inside a cached few-shot prefix, then greedily decodes `max_new_tokens` concept tokens.
+  // Automatically suppresses live ITAP emission and steering during decoding, and restores prefix cache.
+  PeakDecodeResult decode_patchscope(
+      const std::vector<std::int32_t>& prefix_ids,
+      std::int32_t placeholder_id,
+      const std::vector<std::int32_t>& suffix_ids,
+      const std::vector<float>& residual_vec,
+      int inject_block = 2,
+      int max_new_tokens = 10,
+      float patch_scale = 1.0f,
+      float patch_blend = 1.0f,
+      std::int32_t eos_id = 2,
+      std::int32_t newline_id = -1,
+      std::int32_t think_open_id = -1);
 
   // End-to-end generation loop with token callback (returns generated token IDs and timing stats).
   std::vector<std::int32_t> generate(
@@ -305,15 +343,17 @@ class NemoChonkRuntime {
   std::int32_t* h_argmax_id_ = nullptr;  // [kMaxBatch]
   std::vector<std::uint8_t> h_res_mask_;
 
-  // Live ITAP/ITOK telemetry & Xenobrane tap capture (Blocks 9, 19, 29, 39 + arbitrary mid-blocks)
+  // Live ITAP/ITOK telemetry & Xenobrane tap capture (default 8-layer full-model stack, up to 40 blocks)
   std::unique_ptr<TapStreamer> tap_streamer_;
-  __nv_bfloat16* d_tap_buf_ = nullptr;   // [kMaxBatch, 4, H] BF16
+  __nv_bfloat16* d_tap_buf_ = nullptr;   // [kMaxBatch, num_taps, H] BF16
   float* d_extract_buf_ = nullptr;       // [extract_buf_slots_, H] FP32 for exact extraction
   std::size_t extract_buf_slots_ = 0;
-  int tap_blocks_[4] = {9, 19, 29, 39};
+  std::vector<int> tap_blocks_ = {4, 9, 14, 19, 24, 29, 34, 39};
 
   // Live Affect Lab 3-stream Wide Residual steering table ([num_blocks, num_res, H] FP32)
   float* d_steer_table_ = nullptr;
+  float* d_patch_vec_ = nullptr;   // [H] FP32 unit-RMS Patchscopes/SelfIE injection vector
+  bool suppress_taps_ = false;     // Temporarily suppress live ITAP emissions during internal probes
   std::vector<std::uint8_t> steer_block_active_;
   bool has_active_steering_ = false;
   int active_steering_count_ = 0;
