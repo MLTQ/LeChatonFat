@@ -2153,11 +2153,22 @@ int XenobraneFlightItem::semanticAnchorTap() const {
 
 bool XenobraneFlightItem::isHoverSubPeak(int primaryId, const std::vector<LocalSpikeHit> &cluster,
                                          float localSpikeH) const {
-    if (localSpikeH >= 0.72f) return false;
-    const int nTopCheck = std::min(3, static_cast<int>(m_top10.size()));
-    for (int r = 0; r < nTopCheck; ++r) {
-        if (m_top10[static_cast<std::size_t>(r)] == primaryId) return false;
-        if (cluster.size() > 1 && m_top10[static_cast<std::size_t>(r)] == cluster[1].conceptId) return false;
+    (void)localSpikeH;
+    if (!m_pack || m_top10.empty()) return false;
+    const int top0 = m_top10[0];
+    if (primaryId == top0) return false;
+    const int nCheck = std::min(3, static_cast<int>(cluster.size()));
+    for (int k = 0; k < nCheck; ++k) {
+        if (cluster[static_cast<std::size_t>(k)].conceptId == top0) return false;
+    }
+    // Only points on the immediate global #1 summit cone (~12 deg) decode the global residual;
+    // every other tall mountain across the map (even 74% or 90% tall) is decoded as its own localized sub-peak!
+    if (primaryId >= 0 && primaryId < m_pack->numConcepts && top0 >= 0 && top0 < m_pack->numConcepts) {
+        const float *u3 = m_pack->cU3.data();
+        const float dot = u3[static_cast<std::size_t>(primaryId) * 3 + 0] * u3[static_cast<std::size_t>(top0) * 3 + 0] +
+                          u3[static_cast<std::size_t>(primaryId) * 3 + 1] * u3[static_cast<std::size_t>(top0) * 3 + 1] +
+                          u3[static_cast<std::size_t>(primaryId) * 3 + 2] * u3[static_cast<std::size_t>(top0) * 3 + 2];
+        if (dot >= 0.978f) return false;
     }
     return true;
 }
