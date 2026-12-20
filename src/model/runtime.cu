@@ -164,6 +164,51 @@ __global__ void add_wide_resid_steering_f32_kernel(
   }
 }
 
+// Per-token, per-stream directional ablation for negative Xenobrane Sculpt Pins (concept suppression):
+// For each active ablated unit-L2 direction u_k with factor beta_k > 0:
+//   dot = <stream_s, u_k>;  if (dot > 0) stream_s -= beta_k * dot * u_k
+// Leaves unrelated thoughts (dot <= 0) 100% untouched!
+__global__ void ablate_wide_resid_dirs_f32_kernel(
+    float* __restrict__ streams,
+    const float* __restrict__ ablate_vecs,      // [n_ablate, H] unit-L2
+    const float* __restrict__ ablate_betas,     // [n_ablate]
+    const std::uint32_t* __restrict__ ablate_smasks,  // [n_ablate]
+    std::uint32_t block_mask,
+    int n_ablate, int H, int num_res) {
+  __shared__ float smem[256];
+  const int tok = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const std::size_t tok_base = static_cast<std::size_t>(tok) * static_cast<std::size_t>(num_res) * H;
+  for (int k = 0; k < n_ablate; ++k) {
+    if (((block_mask >> k) & 1u) == 0u) continue;
+    const float* u = ablate_vecs + static_cast<std::size_t>(k) * H;
+    const float beta = ablate_betas[k];
+    const std::uint32_t smask = ablate_smasks[k];
+    for (int s = 0; s < num_res; ++s) {
+      if (((smask >> s) & 1u) == 0u) continue;
+      float* st = streams + tok_base + static_cast<std::size_t>(s) * H;
+      float local_dot = 0.0f;
+      for (int i = tid; i < H; i += static_cast<int>(blockDim.x)) {
+        local_dot += st[i] * u[i];
+      }
+      smem[tid] = local_dot;
+      __syncthreads();
+      for (int stride = static_cast<int>(blockDim.x) / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        __syncthreads();
+      }
+      const float dot = smem[0];
+      if (dot > 0.0f) {
+        const float sub = beta * dot;
+        for (int i = tid; i < H; i += static_cast<int>(blockDim.x)) {
+          st[i] -= sub * u[i];
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
+
 // Single-block per-stream RMS-matched Wide Residual patch for Patchscopes / SelfIE peak decoding.
 // Matches each of the `num_res` wide residual streams' live RMS norm so patching never causes norm shock!
 __global__ void patch_wide_resid_rms_matched_f32_kernel(
@@ -364,6 +409,7 @@ NemoChonkRuntime::NemoChonkRuntime(const CheckpointManifest& manifest, const Run
     }
   }
   steer_block_active_.assign(static_cast<std::size_t>(std::max(1, nb)), 0);
+  ablate_block_mask_.assign(static_cast<std::size_t>(std::max(1, nb)), 0u);
   if (!opts_.tap_socket.empty() && !tap_blocks_.empty()) {
     tap_streamer_ = std::make_unique<TapStreamer>(
         opts_.tap_socket, manifest_.config.dim, static_cast<std::int32_t>(tap_blocks_.size()));
@@ -573,6 +619,9 @@ void NemoChonkRuntime::free_state_and_scratch() {
   cf(d_extract_buf_);
   extract_buf_slots_ = 0;
   cf(d_steer_table_);
+  cf(d_ablate_vecs_);
+  cf(d_ablate_betas_);
+  cf(d_ablate_smasks_);
   cf(d_patch_vec_);
 
   if (h_embed_tmp_) { cudaFreeHost(h_embed_tmp_); h_embed_tmp_ = nullptr; }
@@ -934,21 +983,54 @@ void NemoChonkRuntime::set_steering(const std::vector<SteeringSpec>& specs) {
 
   std::vector<float> table(static_cast<std::size_t>(nb) * num_res * H, 0.0f);
   steer_block_active_.assign(static_cast<std::size_t>(nb), 0);
+  ablate_block_mask_.assign(static_cast<std::size_t>(nb), 0u);
+  std::vector<float> ablate_vecs;
+  std::vector<float> ablate_betas;
+  std::vector<std::uint32_t> ablate_smasks;
+
   active_steering_count_ = 0;
-  bool any = false;
+  active_ablate_count_ = 0;
+  bool any_add = false;
 
   for (const auto& sp : specs) {
     if (std::abs(sp.strength) < 1e-5f || static_cast<int>(sp.vector.size()) != H) continue;
     const int l0 = std::clamp(sp.layer_start, 0, nb - 1);
     const int l1 = std::clamp(sp.layer_end, l0, nb - 1);
     const std::uint32_t mask = (sp.stream_mask == 0u) ? ((1u << num_res) - 1u) : sp.stream_mask;
+    ++active_steering_count_;
+
+    if (sp.directional_ablate && (sp.ablate_beta > 0.0f || sp.strength < 0.0f) &&
+        active_ablate_count_ < kMaxAblate) {
+      // Orthogonal projection ablation along unit-L2 concept direction (surgical suppression / blindness!)
+      double sq = 0.0;
+      for (int i = 0; i < H; ++i) {
+        const double v = static_cast<double>(sp.vector[static_cast<std::size_t>(i)]);
+        sq += v * v;
+      }
+      if (sq > 1e-12) {
+        const float inv = static_cast<float>(1.0 / std::sqrt(sq));
+        const int idx = active_ablate_count_++;
+        ablate_vecs.reserve(static_cast<std::size_t>(active_ablate_count_) * H);
+        for (int i = 0; i < H; ++i) {
+          ablate_vecs.push_back(sp.vector[static_cast<std::size_t>(i)] * inv);
+        }
+        const float beta = (sp.ablate_beta > 0.0f) ? sp.ablate_beta : (-sp.strength);
+        ablate_betas.push_back(std::clamp(beta, 0.05f, 1.85f));
+        ablate_smasks.push_back(mask);
+        for (int b = l0; b <= l1; ++b) {
+          ablate_block_mask_[static_cast<std::size_t>(b)] |= (1u << idx);
+        }
+      }
+      // If ablate_beta was NOT explicitly paired with an additive repulsion strength, skip additive table
+      if (sp.ablate_beta <= 0.0f) continue;
+    }
+
     const int n_layers = std::max(1, l1 - l0 + 1);
     // Distribute cleanly across the active layer span so strength=1.0 is well-calibrated!
     const float per_layer_scale = sp.rms_distributed
                                       ? (sp.strength / std::sqrt(static_cast<float>(n_layers)))
                                       : (sp.strength / static_cast<float>(n_layers));
-    ++active_steering_count_;
-    any = true;
+    any_add = true;
     for (int b = l0; b <= l1; ++b) {
       steer_block_active_[static_cast<std::size_t>(b)] = 1;
       for (int s = 0; s < num_res; ++s) {
@@ -962,17 +1044,41 @@ void NemoChonkRuntime::set_steering(const std::vector<SteeringSpec>& specs) {
     }
   }
 
-  has_active_steering_ = any;
+  has_active_steering_ = any_add || (active_ablate_count_ > 0);
   prefix_snap_valid_ = false;
   prefix_snap_mtp_primed_ = false;
-  if (any) {
+  if (any_add || active_ablate_count_ > 0) {
     LECHATON_CUDA_CHECK(cudaSetDevice(opts_.primary_device));
+  }
+  if (any_add) {
     const std::size_t bytes = table.size() * sizeof(float);
     if (!d_steer_table_) {
       LECHATON_CUDA_CHECK(cudaMalloc(&d_steer_table_, bytes));
     }
     LECHATON_CUDA_CHECK(cudaMemcpyAsync(
         d_steer_table_, table.data(), bytes, cudaMemcpyHostToDevice, compute_stream_));
+  }
+  if (active_ablate_count_ > 0) {
+    if (!d_ablate_vecs_) {
+      LECHATON_CUDA_CHECK(cudaMalloc(&d_ablate_vecs_, static_cast<std::size_t>(kMaxAblate) * H * sizeof(float)));
+    }
+    if (!d_ablate_betas_) {
+      LECHATON_CUDA_CHECK(cudaMalloc(&d_ablate_betas_, static_cast<std::size_t>(kMaxAblate) * sizeof(float)));
+    }
+    if (!d_ablate_smasks_) {
+      LECHATON_CUDA_CHECK(cudaMalloc(&d_ablate_smasks_, static_cast<std::size_t>(kMaxAblate) * sizeof(std::uint32_t)));
+    }
+    LECHATON_CUDA_CHECK(cudaMemcpyAsync(
+        d_ablate_vecs_, ablate_vecs.data(), ablate_vecs.size() * sizeof(float),
+        cudaMemcpyHostToDevice, compute_stream_));
+    LECHATON_CUDA_CHECK(cudaMemcpyAsync(
+        d_ablate_betas_, ablate_betas.data(), ablate_betas.size() * sizeof(float),
+        cudaMemcpyHostToDevice, compute_stream_));
+    LECHATON_CUDA_CHECK(cudaMemcpyAsync(
+        d_ablate_smasks_, ablate_smasks.data(), ablate_smasks.size() * sizeof(std::uint32_t),
+        cudaMemcpyHostToDevice, compute_stream_));
+  }
+  if (any_add || active_ablate_count_ > 0) {
     LECHATON_CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
   }
 }
@@ -1371,6 +1477,16 @@ void NemoChonkRuntime::forward_batch_tokens(
           d_steer_table_ + static_cast<std::size_t>(b_idx) * static_cast<std::size_t>(num_res) * H;
       add_wide_resid_steering_f32_kernel<<<sgrid, 256, 0, compute_stream_>>>(
           d_streams_, blk_delta, H, num_res);
+    }
+
+    // Directional Ablation hook for negative pinned Xenobrane Sculpt concepts (0% overhead when inactive!)
+    if (has_active_steering_ && active_ablate_count_ > 0 &&
+        b_idx < static_cast<int>(ablate_block_mask_.size()) &&
+        ablate_block_mask_[static_cast<std::size_t>(b_idx)] != 0u) {
+      ablate_wide_resid_dirs_f32_kernel<<<TB, 256, 0, compute_stream_>>>(
+          d_streams_, d_ablate_vecs_, d_ablate_betas_, d_ablate_smasks_,
+          ablate_block_mask_[static_cast<std::size_t>(b_idx)],
+          active_ablate_count_, H, num_res);
     }
 
     // Optional single-block FP32 residual extraction (for Affect Lab contrastive extraction)
@@ -2041,9 +2157,28 @@ std::vector<std::int32_t> NemoChonkRuntime::generate(
     std::int32_t eos_id,
     const std::function<bool(std::int32_t)>& on_token,
     GenerateStats* out_stats,
-    const std::function<void(int, int)>& on_prefill) {
+    const std::function<void(int, int)>& on_prefill,
+    const BranchSteerOptions* branch_steer) {
   if (prompt_ids.empty() || max_new_tokens <= 0) return {};
   LECHATON_CUDA_CHECK(cudaSetDevice(opts_.primary_device));
+
+  struct BranchSteerGuard {
+    NemoChonkRuntime* rt = nullptr;
+    const BranchSteerOptions* opts = nullptr;
+    bool prev_suppress = false;
+    ~BranchSteerGuard() {
+      if (rt) {
+        rt->suppress_taps_ = prev_suppress;
+        if (opts) rt->set_steering(opts->base_specs);
+      }
+    }
+  } branch_guard{branch_steer ? this : nullptr, branch_steer, suppress_taps_};
+
+  const bool suppress_prefill_taps = (branch_steer != nullptr && branch_steer->suppress_prefill_taps);
+  if (branch_steer != nullptr) {
+    set_steering(branch_steer->base_specs);
+  }
+
   const auto& c = manifest_.config;
   const int H = c.dim;
   const int V = c.vocab_size;
@@ -2069,6 +2204,7 @@ std::vector<std::int32_t> NemoChonkRuntime::generate(
   const int N = static_cast<int>(prompt_ids.size());
   const int P_snap = static_cast<int>(prefix_snap_tokens_.size());
   const bool reuse_hot_prefix =
+      (branch_steer == nullptr) &&
       prefix_snap_valid_ && P_snap > 0 && P_snap <= N && seq_len_ == P_snap &&
       std::equal(prefix_snap_tokens_.begin(), prefix_snap_tokens_.end(), prompt_ids.begin()) &&
       (!use_spec || prefix_snap_mtp_primed_);
@@ -2108,7 +2244,7 @@ std::vector<std::int32_t> NemoChonkRuntime::generate(
         pack_tap_meta(sampling.temperature, in_thinking, l1_pct));
   };
 
-  if (tap_streamer_ && tap_streamer_->has_listener()) {
+  if (!suppress_prefill_taps && tap_streamer_ && tap_streamer_->has_listener()) {
     tap_streamer_->emit_tokens(TapPhase::Prefill, 0, prompt_ids);
   }
 
@@ -2141,40 +2277,87 @@ std::vector<std::int32_t> NemoChonkRuntime::generate(
             prompt_ids.data() + start_pos, d_last_h_, 1, /*mtp_base_pos=*/start_pos - 1,
             d_mtp_h_, nullptr, nullptr, /*need_last_logits=*/false);
       }
-      int pos = start_pos;
-      while (pos < N) {
-        const int tb = std::min(kMaxBatch, N - pos);
-        last_tb = tb;
-        const bool is_last_batch = (pos + tb == N);
+      if (branch_steer != nullptr) {
+        // 1) Prefill tokens [0..N-2] cleanly under original `base_specs` (suppressing prefill taps if requested)
+        suppress_taps_ = suppress_prefill_taps;
+        int pos = start_pos;
+        const int pre_end = std::max(start_pos, N - 1);
+        while (pos < pre_end) {
+          const int tb = std::min(kMaxBatch, pre_end - pos);
+          forward_batch_tokens(
+              prompt_ids.data() + pos, tb, nullptr, nullptr,
+              /*save_gdp_snaps=*/false, /*last_token_logits_only=*/true);
+          if (use_spec) {
+            const int mtp_n = std::min(tb, N - 1 - pos);
+            if (mtp_n > 0) {
+              run_mtp_batch(
+                  prompt_ids.data() + pos + 1, d_final_h_, mtp_n, /*mtp_base_pos=*/pos,
+                  d_mtp_h_, nullptr, nullptr, /*need_last_logits=*/false);
+            }
+          }
+          pos += tb;
+          if (on_prefill) on_prefill(pos, N);
+        }
+        // 2) Apply sculpted `branch_specs` at the exact paused branch token `N - 1`!
+        suppress_taps_ = false;
+        set_steering(branch_steer->branch_specs);
+        last_tb = 1;
         forward_batch_tokens(
-            prompt_ids.data() + pos, tb,
-            (!use_gpu_argmax && is_last_batch) ? logits.data() : nullptr,
-            (use_gpu_argmax && is_last_batch) ? &first_tok : nullptr,
+            prompt_ids.data() + (N - 1), 1,
+            (!use_gpu_argmax) ? logits.data() : nullptr,
+            (use_gpu_argmax) ? &first_tok : nullptr,
             /*save_gdp_snaps=*/false, /*last_token_logits_only=*/true);
-        if (tap_streamer_ && tap_streamer_->has_listener()) {
-          emit_tap_slot(tb - 1, TapPhase::Prefill, prompt_ids[static_cast<std::size_t>(pos + tb - 1)],
-                        pos + tb - 1, 0, 0);
-        }
         if (use_spec) {
-          const int mtp_n = std::min(tb, N - 1 - pos);
-          if (mtp_n > 0) {
-            run_mtp_batch(
-                prompt_ids.data() + pos + 1, d_final_h_, mtp_n, /*mtp_base_pos=*/pos,
-                d_mtp_h_, nullptr, nullptr, /*need_last_logits=*/false);
-          }
-          if (is_last_batch) {
-            LECHATON_CUDA_CHECK(cudaMemcpyAsync(
-                d_last_h_, d_final_h_ + static_cast<std::size_t>(tb - 1) * H,
-                static_cast<std::size_t>(H) * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_));
-            LECHATON_CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
-          }
+          LECHATON_CUDA_CHECK(cudaMemcpyAsync(
+              d_last_h_, d_final_h_,
+              static_cast<std::size_t>(H) * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_));
+          LECHATON_CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
         }
-        pos += tb;
-        if (on_prefill) on_prefill(pos, N);
-      }
-      if (!use_gpu_argmax) {
-        mask_logits_if_needed(logits.data());
-        first_tok = kernels::sample_logits_host_f32(logits.data(), V, sampling, rng).token_id;
+        if (on_prefill) on_prefill(N, N);
+        if (!use_gpu_argmax) {
+          mask_logits_if_needed(logits.data());
+          first_tok = kernels::sample_logits_host_f32(logits.data(), V, sampling, rng).token_id;
+        }
+        // 3) In impulse-only mode, release steering immediately after the branch token!
+        if (branch_steer->impulse_only) {
+          set_steering(branch_steer->base_specs);
+        }
+      } else {
+        int pos = start_pos;
+        while (pos < N) {
+          const int tb = std::min(kMaxBatch, N - pos);
+          last_tb = tb;
+          const bool is_last_batch = (pos + tb == N);
+          forward_batch_tokens(
+              prompt_ids.data() + pos, tb,
+              (!use_gpu_argmax && is_last_batch) ? logits.data() : nullptr,
+              (use_gpu_argmax && is_last_batch) ? &first_tok : nullptr,
+              /*save_gdp_snaps=*/false, /*last_token_logits_only=*/true);
+          if (tap_streamer_ && tap_streamer_->has_listener()) {
+            emit_tap_slot(tb - 1, TapPhase::Prefill, prompt_ids[static_cast<std::size_t>(pos + tb - 1)],
+                          pos + tb - 1, 0, 0);
+          }
+          if (use_spec) {
+            const int mtp_n = std::min(tb, N - 1 - pos);
+            if (mtp_n > 0) {
+              run_mtp_batch(
+                  prompt_ids.data() + pos + 1, d_final_h_, mtp_n, /*mtp_base_pos=*/pos,
+                  d_mtp_h_, nullptr, nullptr, /*need_last_logits=*/false);
+            }
+            if (is_last_batch) {
+              LECHATON_CUDA_CHECK(cudaMemcpyAsync(
+                  d_last_h_, d_final_h_ + static_cast<std::size_t>(tb - 1) * H,
+                  static_cast<std::size_t>(H) * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_));
+              LECHATON_CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+            }
+          }
+          pos += tb;
+          if (on_prefill) on_prefill(pos, N);
+        }
+        if (!use_gpu_argmax) {
+          mask_logits_if_needed(logits.data());
+          first_tok = kernels::sample_logits_host_f32(logits.data(), V, sampling, rng).token_id;
+        }
       }
     }
   }

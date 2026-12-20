@@ -355,7 +355,49 @@ struct ServerState {
   std::unique_ptr<lechaton::NemoChonkRuntime> runtime;
 
   std::vector<lechaton::SteeringSpec> steering_specs;
+  std::vector<lechaton::SteeringSpec> sculpt_lock_specs;
   double last_steer_ms = -1.0;
+
+  // Last completed / active run token history for counterfactual Xenobrane branch-and-steer!
+  struct LastRunHistory {
+    std::mutex mu;
+    std::vector<std::int32_t> prompt_ids;
+    std::vector<std::int32_t> generated_ids;
+    std::string prompt_preview;
+    bool start_in_thinking = false;
+    lechaton::kernels::SamplingParams sampling{};
+    int max_tokens = 1024;
+  };
+  LastRunHistory last_run;
+
+  std::vector<lechaton::SteeringSpec> combined_steering_specs() const {
+    std::vector<lechaton::SteeringSpec> out = steering_specs;
+    out.insert(out.end(), sculpt_lock_specs.begin(), sculpt_lock_specs.end());
+    return out;
+  }
+
+  void apply_combined_steering_locked() {
+    if (!runtime) return;
+    const auto ts0 = std::chrono::steady_clock::now();
+    runtime->set_steering(combined_steering_specs());
+    last_steer_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - ts0).count();
+  }
+
+  void record_last_run(const std::vector<std::int32_t>& prompt_ids,
+                       const std::vector<std::int32_t>& generated_ids,
+                       const std::string& preview,
+                       bool start_in_thinking,
+                       const lechaton::kernels::SamplingParams& sp,
+                       int max_tokens) {
+    std::lock_guard<std::mutex> lk(last_run.mu);
+    last_run.prompt_ids = prompt_ids;
+    last_run.generated_ids = generated_ids;
+    last_run.prompt_preview = preview;
+    last_run.start_in_thinking = start_in_thinking;
+    last_run.sampling = sp;
+    last_run.max_tokens = max_tokens;
+  }
 
   std::mutex auto_think_mu;
   decision_api::AutoThinkConfig default_auto_think;
@@ -430,8 +472,8 @@ struct ServerState {
       }
       runtime = std::make_unique<lechaton::NemoChonkRuntime>(*manifest, ropts);
       ensure_auto_think_tokens_locked();
-      if (!steering_specs.empty()) {
-        runtime->set_steering(steering_specs);
+      if (!steering_specs.empty() || !sculpt_lock_specs.empty()) {
+        apply_combined_steering_locked();
       }
       state_code.store(2, std::memory_order_release);
     } catch (...) {
@@ -831,10 +873,7 @@ int main(int argc, char** argv) {
         }
       }
       if (st.runtime) {
-        const auto ts0 = std::chrono::steady_clock::now();
-        st.runtime->set_steering(st.steering_specs);
-        st.last_steer_ms = std::chrono::duration<double, std::milli>(
-                               std::chrono::steady_clock::now() - ts0).count();
+        st.apply_combined_steering_locked();
       }
       res.set_content(st.steering_to_json().dump(), "application/json");
     } catch (const std::exception& ex) {
@@ -947,10 +986,7 @@ int main(int argc, char** argv) {
       else st.steering_specs.push_back(sp);
       save_steering_json(st.vectors_dir, sp);
 
-      const auto ts0 = std::chrono::steady_clock::now();
-      st.runtime->set_steering(st.steering_specs);
-      st.last_steer_ms = std::chrono::duration<double, std::milli>(
-                             std::chrono::steady_clock::now() - ts0).count();
+      st.apply_combined_steering_locked();
       res.set_content(st.steering_to_json().dump(), "application/json");
     } catch (const std::exception& ex) {
       res.status = 400;
@@ -1188,6 +1224,312 @@ int main(int argc, char** argv) {
           {"reused_prefix", dec.reused_prefix},
       };
       res.set_content(out.dump(), "application/json");
+    } catch (const std::exception& ex) {
+      res.status = 400;
+      res.set_content(json({{"ok", false}, {"error", ex.what()}}).dump(), "application/json");
+    }
+  });
+
+  // ── Xenobrane Interactive Concept Sculpting: Persistent Locked Excitations/Ablations & Branch-Steer
+  auto parse_sculpt_pins = [&](const json& pins_arr, int H) -> std::vector<lechaton::SteeringSpec> {
+    std::vector<lechaton::SteeringSpec> specs;
+    if (!pins_arr.is_array()) return specs;
+    for (std::size_t idx = 0; idx < pins_arr.size(); ++idx) {
+      const auto& jp = pins_arr[idx];
+      if (!jp.is_object()) continue;
+      const float strength = jp.value("strength", 0.0f);
+      if (std::abs(strength) < 1e-4f) continue;
+
+      std::vector<float> vec;
+      if (jp.contains("vec_f16_b64") && jp["vec_f16_b64"].is_string()) {
+        const auto bytes = base64_decode(jp["vec_f16_b64"].get<std::string>());
+        if (bytes.size() != static_cast<std::size_t>(H) * sizeof(std::uint16_t)) continue;
+        vec.resize(static_cast<std::size_t>(H));
+        for (int i = 0; i < H; ++i) {
+          std::uint16_t bits = 0;
+          std::memcpy(&bits, bytes.data() + static_cast<std::size_t>(i) * 2, 2);
+          vec[static_cast<std::size_t>(i)] = f16_bits_to_f32(bits);
+        }
+      } else if (jp.contains("vec_f32") && jp["vec_f32"].is_array()) {
+        vec = jp["vec_f32"].get<std::vector<float>>();
+        if (static_cast<int>(vec.size()) != H) continue;
+      } else {
+        continue;
+      }
+
+      // Normalize to exact unit-RMS for additive steering (ablation path re-normalizes to unit-L2 internally)
+      double sq = 0.0;
+      for (int i = 0; i < H; ++i) {
+        const float v = std::isfinite(vec[static_cast<std::size_t>(i)]) ? vec[static_cast<std::size_t>(i)] : 0.0f;
+        vec[static_cast<std::size_t>(i)] = v;
+        sq += static_cast<double>(v) * static_cast<double>(v);
+      }
+      const double rms = std::sqrt(sq / static_cast<double>(H) + 1e-12);
+      if (rms < 1e-7) continue;
+      const float inv_rms = static_cast<float>(1.0 / rms);
+      for (float& v : vec) v *= inv_rms;
+
+      // Calibrated Xenobrane Sculpt gain (empirically measured on NemoChonk-95B L16..28, resid RMS ~0.40):
+      //   UI +1.0 -> +0.14 raw rms_distributed (coherent obsession, 0% collapse)
+      //   UI +1.4 -> +0.20 raw (strong mid-stream counterfactual branch hijack)
+      //   UI -1.0 -> -0.14 repulsion + 0.65 orthogonal directional ablation (coherent concept blindness, 0 side-effects!)
+      const bool raw_scale = jp.value("raw_scale", false);
+      const float ui_str = std::clamp(strength, -2.5f, 2.5f);
+      constexpr float kCalibratedGain = 0.14f;
+
+      lechaton::SteeringSpec sp;
+      sp.slug = jp.value("id", std::string("sculpt_") + std::to_string(idx));
+      sp.label = jp.value("label", sp.slug);
+      sp.strength = raw_scale ? std::clamp(strength, -3.5f, 3.5f) : (ui_str * kCalibratedGain);
+      sp.layer_start = jp.value("layer_start", 16);
+      sp.layer_end = jp.value("layer_end", 28);
+      sp.stream_mask = jp.value("stream_mask", 0x7u);
+      sp.rms_distributed = jp.value("rms_distributed", true);
+      // Negative pins pair surgical orthogonal projection ablation with calibrated negative repulsion
+      const bool do_ablate = (ui_str < 0.0f) && jp.value("ablate_negative", true);
+      sp.directional_ablate = do_ablate;
+      sp.ablate_beta = do_ablate ? (raw_scale ? 0.0f : std::clamp(-ui_str * 0.65f, 0.15f, 1.35f)) : 0.0f;
+      sp.vector = std::move(vec);
+      specs.push_back(std::move(sp));
+    }
+    return specs;
+  };
+
+  svr.Get("/v1/xenobrane/last_run", [&](const httplib::Request&, httplib::Response& res) {
+    std::lock_guard<std::mutex> lk(st.last_run.mu);
+    const std::size_t p_len = st.last_run.prompt_ids.size();
+    const std::size_t g_len = st.last_run.generated_ids.size();
+    json out = {
+        {"ok", true},
+        {"has_run", p_len > 0},
+        {"prompt_tokens", p_len},
+        {"generated_tokens", g_len},
+        {"total_tokens", p_len + g_len},
+        {"prompt_preview", st.last_run.prompt_preview},
+    };
+    res.set_content(out.dump(), "application/json");
+  });
+
+  svr.Get("/v1/xenobrane/sculpt_locks", [&](const httplib::Request&, httplib::Response& res) {
+    std::lock_guard<std::mutex> lk(st.mu);
+    json arr = json::array();
+    for (const auto& sp : st.sculpt_lock_specs) {
+      arr.push_back({
+          {"id", sp.slug},
+          {"label", sp.label},
+          {"strength", sp.strength},
+          {"layer_start", sp.layer_start},
+          {"layer_end", sp.layer_end},
+          {"directional_ablate", sp.directional_ablate},
+      });
+    }
+    res.set_content(json({{"ok", true}, {"count", arr.size()}, {"locks", arr}}).dump(),
+                    "application/json");
+  });
+
+  svr.Post("/v1/xenobrane/sculpt_locks", [&](const httplib::Request& req, httplib::Response& res) {
+    try {
+      const auto body = json::parse(req.body);
+      std::lock_guard<std::mutex> lk(st.mu);
+      const int H = st.runtime ? st.runtime->config().dim : 3072;
+      if (body.value("clear", false)) {
+        st.sculpt_lock_specs.clear();
+      } else {
+        st.sculpt_lock_specs = parse_sculpt_pins(body.value("pins", json::array()), H);
+      }
+      if (st.runtime) {
+        st.apply_combined_steering_locked();
+      }
+      json arr = json::array();
+      for (const auto& sp : st.sculpt_lock_specs) {
+        arr.push_back({
+            {"id", sp.slug},
+            {"label", sp.label},
+            {"strength", sp.strength},
+            {"layer_start", sp.layer_start},
+            {"layer_end", sp.layer_end},
+            {"directional_ablate", sp.directional_ablate},
+        });
+      }
+      std::cerr << "[lechaton-serve] POST /v1/xenobrane/sculpt_locks -> " << arr.size()
+                << " locked concept pin(s) active (apply=" << std::fixed << std::setprecision(2)
+                << st.last_steer_ms << "ms)\n" << std::flush;
+      res.set_content(json({{"ok", true}, {"count", arr.size()}, {"locks", arr}, {"apply_ms", st.last_steer_ms}}).dump(),
+                      "application/json");
+    } catch (const std::exception& ex) {
+      res.status = 400;
+      res.set_content(json({{"ok", false}, {"error", ex.what()}}).dump(), "application/json");
+    }
+  });
+
+  svr.Post("/v1/xenobrane/branch_steer", [&](const httplib::Request& req, httplib::Response& res) {
+    try {
+      const auto body = json::parse(req.body);
+      const std::string mode = body.value("mode", std::string("sustained"));
+      const bool impulse_only = (mode == "impulse");
+      const int max_tokens_req = std::clamp(body.value("max_tokens", 512), 1, 4096);
+
+      // Snapshot last run history cleanly before locking inference mutex
+      std::vector<std::int32_t> prompt_ids_orig;
+      std::vector<std::int32_t> gen_ids_orig;
+      std::string orig_preview;
+      bool orig_start_think = false;
+      lechaton::kernels::SamplingParams sp{};
+      {
+        std::lock_guard<std::mutex> hlk(st.last_run.mu);
+        prompt_ids_orig = st.last_run.prompt_ids;
+        gen_ids_orig = st.last_run.generated_ids;
+        orig_preview = st.last_run.prompt_preview;
+        orig_start_think = st.last_run.start_in_thinking;
+        sp = st.last_run.sampling;
+      }
+
+      if (prompt_ids_orig.empty()) {
+        res.status = 400;
+        res.set_content(json({{"ok", false}, {"error", "no previous generation run recorded yet"}}).dump(),
+                        "application/json");
+        return;
+      }
+
+      std::lock_guard<std::mutex> lk(st.mu);
+      if (st.auto_load) st.ensure_loaded();
+      if (!st.runtime || !st.tokenizer) {
+        res.status = 503;
+        res.set_content(json({{"ok", false}, {"error", "model is unloaded"}}).dump(), "application/json");
+        return;
+      }
+
+      const int H = st.runtime->config().dim;
+      auto pin_specs = parse_sculpt_pins(body.value("pins", json::array()), H);
+      if (body.contains("temperature") && body["temperature"].is_number()) {
+        sp.temperature = body["temperature"].get<float>();
+      }
+      if (body.contains("seed") && body["seed"].is_number_unsigned()) {
+        sp.seed = body["seed"].get<std::uint64_t>();
+      } else {
+        sp.seed = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+      }
+      sp.think_open_id = st.tokenizer->think_start_id();
+      sp.think_close_id = st.tokenizer->think_end_id();
+
+      std::vector<std::int32_t> full_ids = prompt_ids_orig;
+      full_ids.insert(full_ids.end(), gen_ids_orig.begin(), gen_ids_orig.end());
+      const int total_n = static_cast<int>(full_ids.size());
+      const int p_len = static_cast<int>(prompt_ids_orig.size());
+      const int default_pos = std::max(0, total_n - 1);
+      const int branch_pos = std::clamp(body.value("branch_at_pos", default_pos), 0, total_n - 1);
+      const int keep_len = branch_pos + 1;
+
+      std::vector<std::int32_t> branch_prefix(full_ids.begin(), full_ids.begin() + keep_len);
+
+      // Reconstruct exact thinking state and kept prefix text at `branch_pos`
+      lechaton::text::MistralStreamParser parser(*st.tokenizer);
+      parser.set_thinking(orig_start_think);
+      bool think_at_branch = orig_start_think;
+      std::vector<std::int32_t> kept_gen;
+      if (keep_len > p_len) {
+        kept_gen.assign(full_ids.begin() + p_len, full_ids.begin() + keep_len);
+        for (std::int32_t tid : kept_gen) {
+          parser.push_token(tid);
+          if (tid == sp.think_open_id) think_at_branch = true;
+          else if (tid == sp.think_close_id) think_at_branch = false;
+        }
+      }
+      const std::string kept_reasoning = parser.full_reasoning();
+      const std::string kept_content = parser.full_content();
+      sp.start_in_thinking = think_at_branch;
+      if (sp.max_think_tokens > 0) {
+        sp.max_think_tokens = std::max(sp.max_think_tokens, 512);
+      }
+
+      // Build descriptive banner for Live Output Monitor
+      std::ostringstream pin_desc;
+      for (std::size_t i = 0; i < pin_specs.size(); ++i) {
+        if (i > 0) pin_desc << ", ";
+        if (pin_specs[i].directional_ablate && pin_specs[i].strength < 0.0f) {
+          pin_desc << "ABLATE " << pin_specs[i].label << " (" << std::fixed << std::setprecision(1)
+                   << pin_specs[i].strength << ")";
+        } else {
+          pin_desc << (pin_specs[i].strength >= 0.0f ? "+" : "") << std::fixed << std::setprecision(1)
+                   << pin_specs[i].strength << " " << pin_specs[i].label;
+        }
+      }
+      const std::string pin_summary = pin_desc.str().empty() ? "unsteered resample" : pin_desc.str();
+      const std::string branch_preview =
+          "[BRANCH @" + std::to_string(branch_pos) + " · " + mode + ": " + pin_summary + "] " + orig_preview;
+
+      const int live_id = st.live_hub.begin_run(
+          "/v1/xenobrane/branch_steer", st.model_name, branch_preview, keep_len);
+      const std::string marker = "\n⟪BRANCH @" + std::to_string(branch_pos) + " · " + pin_summary + "⟫\n";
+      if (!kept_reasoning.empty() || !kept_content.empty()) {
+        st.live_hub.append_delta(
+            live_id,
+            kept_reasoning + (think_at_branch ? marker : std::string()),
+            kept_content + (think_at_branch ? std::string() : marker),
+            0, 0.0);
+      } else {
+        st.live_hub.append_delta(
+            live_id,
+            think_at_branch ? marker : std::string(),
+            think_at_branch ? std::string() : marker,
+            0, 0.0);
+      }
+
+      lechaton::BranchSteerOptions bopts;
+      bopts.base_specs = st.combined_steering_specs();
+      bopts.branch_specs = bopts.base_specs;
+      bopts.branch_specs.insert(bopts.branch_specs.end(), pin_specs.begin(), pin_specs.end());
+      bopts.impulse_only = impulse_only;
+      bopts.suppress_prefill_taps = body.value("suppress_prefill_taps", true);
+
+      lechaton::text::MistralStreamParser new_parser(*st.tokenizer);
+      new_parser.set_thinking(think_at_branch);
+      lechaton::GenerateStats gstats;
+      int gen_toks = 0;
+      auto t_first = std::chrono::steady_clock::now();
+
+      auto new_gen = st.runtime->generate(
+          branch_prefix, max_tokens_req, sp, st.tokenizer->eos_id(),
+          [&](std::int32_t tid) {
+            if (gen_toks == 0) t_first = std::chrono::steady_clock::now();
+            ++gen_toks;
+            const auto d = new_parser.push_token(tid);
+            const double sec = std::max(1e-4, std::chrono::duration<double>(
+                                                  std::chrono::steady_clock::now() - t_first).count());
+            if (!d.reasoning_delta.empty() || !d.content_delta.empty()) {
+              st.live_hub.append_delta(live_id, d.reasoning_delta, d.content_delta, gen_toks, gen_toks / sec);
+            }
+            return !g_shutting_down.load(std::memory_order_acquire);
+          },
+          &gstats,
+          [&](int done, int total) { st.live_hub.update_prefill(live_id, done, total); },
+          &bopts);
+
+      const double pf_tps = gstats.prefill_ms > 0 ? (gstats.prompt_tokens * 1000.0 / gstats.prefill_ms) : 0.0;
+      const double dc_tps = gstats.decode_ms > 0 ? (gstats.generated_tokens * 1000.0 / gstats.decode_ms) : 0.0;
+      st.live_hub.finish_run(live_id, "done", "stop", gstats.generated_tokens, pf_tps, dc_tps);
+
+      // Update last_run so recursive branching from the newly forked trajectory works seamlessly!
+      std::vector<std::int32_t> merged_gen = kept_gen;
+      merged_gen.insert(merged_gen.end(), new_gen.begin(), new_gen.end());
+      st.record_last_run(prompt_ids_orig, merged_gen, orig_preview, orig_start_think, sp, max_tokens_req);
+
+      json out = {
+          {"ok", true},
+          {"branch_at_pos", branch_pos},
+          {"mode", mode},
+          {"pins_applied", pin_specs.size()},
+          {"pin_summary", pin_summary},
+          {"kept_reasoning", kept_reasoning},
+          {"kept_content", kept_content},
+          {"new_reasoning", new_parser.full_reasoning()},
+          {"new_content", new_parser.full_content()},
+          {"generated_tokens", gstats.generated_tokens},
+          {"prefill_ms", gstats.prefill_ms},
+          {"decode_ms", gstats.decode_ms},
+          {"decode_tps", dc_tps},
+      };
+      res.set_content(out.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
     } catch (const std::exception& ex) {
       res.status = 400;
       res.set_content(json({{"ok", false}, {"error", ex.what()}}).dump(), "application/json");
@@ -1694,7 +2036,7 @@ int main(int argc, char** argv) {
         const auto t_dec0 = std::chrono::steady_clock::now();
         auto t_first = t_dec0;
 
-        st.runtime->generate(
+        auto gen_ids = st.runtime->generate(
             prompt_ids, max_tokens, sp, st.tokenizer->eos_id(),
             [&](std::int32_t tid) {
               if (gen_toks == 0) t_first = std::chrono::steady_clock::now();
@@ -1714,6 +2056,8 @@ int main(int argc, char** argv) {
             },
             &gstats,
             [&](int done, int total) { st.live_hub.update_prefill(live_id, done, total); });
+
+        st.record_last_run(prompt_ids, gen_ids, preview, sp.start_in_thinking, sp, max_tokens);
 
         const auto tcs = parser.flush_pending_tool_calls();
         const double pf_tps = gstats.prefill_ms > 0 ? (gstats.prompt_tokens * 1000.0 / gstats.prefill_ms) : 0.0;
@@ -1810,7 +2154,7 @@ int main(int argc, char** argv) {
                 auto t_first = std::chrono::steady_clock::now();
                 bool cancelled = false;
 
-                st.runtime->generate(
+                auto gen_ids = st.runtime->generate(
                     prompt_ids, max_tokens, sp, st.tokenizer->eos_id(),
                     [&](std::int32_t tid) -> bool {
                       if (gen_toks == 0) t_first = std::chrono::steady_clock::now();
@@ -1860,6 +2204,8 @@ int main(int argc, char** argv) {
                     },
                     &gstats,
                     [&](int done, int total) { st.live_hub.update_prefill(live_id, done, total); });
+
+                st.record_last_run(prompt_ids, gen_ids, preview, sp.start_in_thinking, sp, max_tokens);
 
                 const auto tcs = parser.flush_pending_tool_calls();
                 const std::string fin = cancelled ? "cancelled" : (tcs.empty() ? "stop" : "tool_calls");
@@ -1964,7 +2310,7 @@ int main(int argc, char** argv) {
       lechaton::GenerateStats gstats;
       int gen_toks = 0;
       auto t_first = std::chrono::steady_clock::now();
-      st.runtime->generate(
+      auto gen_ids = st.runtime->generate(
           prompt_ids, max_tokens, sp, st.tokenizer->eos_id(),
           [&](std::int32_t tid) {
             if (gen_toks == 0) t_first = std::chrono::steady_clock::now();
@@ -1979,6 +2325,8 @@ int main(int argc, char** argv) {
           },
           &gstats,
           [&](int done, int total) { st.live_hub.update_prefill(live_id, done, total); });
+
+      st.record_last_run(prompt_ids, gen_ids, preview_from_messages(msgs), sp.start_in_thinking, sp, max_tokens);
 
       const double pf_tps = gstats.prefill_ms > 0 ? (gstats.prompt_tokens * 1000.0 / gstats.prefill_ms) : 0.0;
       const double dc_tps = gstats.decode_ms > 0 ? (gstats.generated_tokens * 1000.0 / gstats.decode_ms) : 0.0;

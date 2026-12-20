@@ -536,6 +536,204 @@ private slots:
         QTest::qWait(220);
         QCOMPARE(requestCount, 1);
     }
+
+    void xenobraneSculptLockAndBranchHttpContract() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString packPath = dir.path() + "/sculpt-test-xenobrane.bin";
+
+        constexpr std::uint32_t C = 64;
+        constexpr std::uint32_t K = 64;
+        constexpr std::uint32_t T = 2;
+        constexpr std::uint32_t H = 128;
+
+        QJsonArray cArr;
+        for (std::uint32_t i = 0; i < C; ++i) {
+            cArr.push_back(QJsonObject{
+                {"n", QString("Concept_%1").arg(i)},
+                {"fn", QString("Concept_%1").arg(i)},
+                {"d", "Physics"},
+                {"x", 1},
+            });
+        }
+        const QByteArray metaBytes = QJsonDocument(QJsonObject{
+            {"fam_tag", "Sculpt Test Pack"},
+            {"mode", "Unit Test"},
+            {"tap_labels", QJsonArray{"D0·L9", "D1·L19"}},
+            {"concepts", cArr},
+        }).toJson(QJsonDocument::Compact);
+
+        QFile f(packPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("XBRN", 4);
+        const std::uint32_t hdr[7] = {1u, C, K, T, H, 1u, std::uint32_t(metaBytes.size())};
+        f.write(reinterpret_cast<const char *>(hdr), sizeof(hdr));
+        std::vector<std::int32_t> tapBlocks = {9, 19};
+        std::vector<float> probeCos = {0.85f, 0.91f};
+        f.write(reinterpret_cast<const char *>(tapBlocks.data()), qint64(tapBlocks.size() * sizeof(std::int32_t)));
+        f.write(reinterpret_cast<const char *>(probeCos.data()), qint64(probeCos.size() * sizeof(float)));
+
+        std::vector<float> lon(C, 0.f), lat(C, 0.f), canopy(C, 0.4f), uXeno(C * K, 0.f);
+        for (std::uint32_t i = 0; i < C; ++i) {
+            lon[i] = -0.9f + 1.8f * float(i % 8) / 7.f;
+            lat[i] = -0.8f + 1.6f * float(i / 8) / 7.f;
+            uXeno[i * K + (i % K)] = 1.0f;
+        }
+        std::vector<float> muX(T * H, 0.f), wPk(T * H * K, 0.f), muT(T * K, 0.f);
+        for (std::uint32_t d = 0; d < T; ++d) {
+            for (std::uint32_t k = 0; k < K; ++k) {
+                wPk[(d * H + k) * K + k] = 1.0f;
+            }
+        }
+        f.write(reinterpret_cast<const char *>(lon.data()), qint64(lon.size() * sizeof(float)));
+        f.write(reinterpret_cast<const char *>(lat.data()), qint64(lat.size() * sizeof(float)));
+        f.write(reinterpret_cast<const char *>(canopy.data()), qint64(canopy.size() * sizeof(float)));
+        f.write(reinterpret_cast<const char *>(uXeno.data()), qint64(uXeno.size() * sizeof(float)));
+        f.write(reinterpret_cast<const char *>(muX.data()), qint64(muX.size() * sizeof(float)));
+        f.write(reinterpret_cast<const char *>(wPk.data()), qint64(wPk.size() * sizeof(float)));
+        f.write(reinterpret_cast<const char *>(muT.data()), qint64(muT.size() * sizeof(float)));
+        f.write(metaBytes);
+        f.close();
+
+        // Localhost HTTP mock handling /v1/xenobrane/extract, /v1/xenobrane/sculpt_locks, and /v1/xenobrane/branch_steer
+        QTcpServer srv;
+        QVERIFY(srv.listen(QHostAddress::LocalHost, 0));
+        int extractCalls = 0;
+        int lockCalls = 0;
+        int lastLockPinCount = -1;
+        bool lastLockCleared = false;
+        int branchCalls = 0;
+        int lastBranchPos = -1;
+        int lastBranchPinCount = -1;
+        QString lastBranchMode;
+
+        QObject::connect(&srv, &QTcpServer::newConnection, &srv, [&]() {
+            while (QTcpSocket *sock = srv.nextPendingConnection()) {
+                auto buf = std::make_shared<QByteArray>();
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock, buf]() {
+                    buf->append(sock->readAll());
+                    const int hdrEnd = buf->indexOf("\r\n\r\n");
+                    if (hdrEnd < 0) return;
+                    const QByteArray hdrs = buf->left(hdrEnd);
+                    const QByteArray firstLine = hdrs.left(hdrs.indexOf("\r\n"));
+                    int contentLen = 0;
+                    for (const QByteArray &line : hdrs.split('\n')) {
+                        if (line.toLower().startsWith("content-length:")) {
+                            contentLen = line.mid(15).trimmed().toInt();
+                        }
+                    }
+                    if (buf->size() < hdrEnd + 4 + contentLen) return;
+                    const QByteArray body = buf->mid(hdrEnd + 4, contentLen);
+                    const QJsonObject reqObj = QJsonDocument::fromJson(body).object();
+
+                    QByteArray respBody;
+                    if (firstLine.contains("/v1/xenobrane/extract")) {
+                        ++extractCalls;
+                        // Return IEEE-754 FP16 vector pointing purely along Concept_3 (0x3C00 = 1.0f16)
+                        QByteArray raw(int(H * sizeof(std::uint16_t)), '\0');
+                        auto *u16 = reinterpret_cast<std::uint16_t *>(raw.data());
+                        u16[3] = 0x3C00u;
+                        respBody = QJsonDocument(QJsonObject{
+                            {"count", 1},
+                            {"num_taps", 1},
+                            {"hidden_dim", int(H)},
+                            {"taps_f16_b64", QString::fromLatin1(raw.toBase64())},
+                        }).toJson(QJsonDocument::Compact);
+                    } else if (firstLine.contains("/v1/xenobrane/sculpt_locks")) {
+                        ++lockCalls;
+                        lastLockCleared = reqObj.value("clear").toBool(false);
+                        lastLockPinCount = reqObj.value("pins").toArray().size();
+                        respBody = QJsonDocument(QJsonObject{
+                            {"ok", true},
+                            {"count", lastLockCleared ? 0 : lastLockPinCount},
+                            {"apply_ms", 0.4},
+                        }).toJson(QJsonDocument::Compact);
+                    } else if (firstLine.contains("/v1/xenobrane/branch_steer")) {
+                        ++branchCalls;
+                        lastBranchPos = reqObj.value("branch_at_pos").toInt(-1);
+                        lastBranchMode = reqObj.value("mode").toString();
+                        lastBranchPinCount = reqObj.value("pins").toArray().size();
+                        respBody = QJsonDocument(QJsonObject{
+                            {"ok", true},
+                            {"branch_at_pos", lastBranchPos},
+                            {"generated_tokens", 12},
+                            {"decode_tps", 68.5},
+                        }).toJson(QJsonDocument::Compact);
+                    }
+                    const QByteArray http =
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                        QByteArray::number(respBody.size()) + "\r\nConnection: close\r\n\r\n" + respBody;
+                    sock->write(http);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                    sock->deleteLater();
+                });
+            }
+        });
+
+        XenobraneFlightItem view;
+        view.setSize(QSizeF(800, 480));
+        view.setPackPath(packPath);
+        view.setApiBaseUrl(QString("http://127.0.0.1:%1").arg(srv.serverPort()));
+
+        // Seed 4-token trajectory at pos = 10, 11, 12, 13
+        std::vector<float> taps(T * H, 0.f);
+        for (int s = 0; s < 4; ++s) {
+            std::fill(taps.begin(), taps.end(), 0.f);
+            for (std::uint32_t d = 0; d < T; ++d) taps[d * H + std::size_t(s)] = 1.0f;
+            view.ingestLiveTap(taps, int(T), int(H), 100 + s, QString("tok%1").arg(s), 10 + s, false, false);
+        }
+        QCOMPARE(view.tokenCount(), 4);
+
+        // 1. Free-form concept extraction -> Top-N matches + automatic 3D sculpt handle!
+        view.extractConceptQuery("thermodynamics");
+        QTRY_VERIFY_WITH_TIMEOUT(extractCalls == 1 && !view.extractBusy(), 2000);
+        QVERIFY(view.extractedMatches().size() >= 2);
+        QCOMPARE(view.extractedMatches()[1].toMap().value("id").toInt(), 3);
+        QCOMPARE(view.sculptPins().size(), 1);
+
+        // 2. Add a second negative ablation pin from 10K concept #5 and LOCK it globally
+        view.addSculptPinFromConcept(5, -1.2);
+        QCOMPARE(view.sculptPins().size(), 2);
+        const QString ablateId = view.sculptPins()[1].toMap().value("id").toString();
+        view.toggleSculptPinLock(ablateId);
+        QCOMPARE(view.lockedPinCount(), 1);
+        QTRY_VERIFY_WITH_TIMEOUT(lockCalls == 1 && lastLockPinCount == 1 && !lastLockCleared, 2000);
+
+        // 3. Pause at token index 2 (pos=12) and run counterfactual branch-steer!
+        view.jumpToToken(2);
+        view.setSculptMode("sustained");
+        view.runBranchFromCurrentToken();
+        QVERIFY(view.hasGhostFork());
+        QCOMPARE(view.tokenCount(), 3);
+        QTRY_VERIFY_WITH_TIMEOUT(branchCalls == 1 && !view.branchBusy(), 2000);
+        QCOMPARE(lastBranchPos, 12);
+        QCOMPARE(lastBranchMode, QString("sustained"));
+        // Only the 1 UNLOCKED pin is sent in branch_steer.pins (locked pin is already in server base_specs!)
+        QCOMPARE(lastBranchPinCount, 1);
+
+        // 4. Incoming branched ITAP tokens at pos=13, 14 append cleanly without clearing ghost fork!
+        std::fill(taps.begin(), taps.end(), 0.f);
+        for (std::uint32_t d = 0; d < T; ++d) taps[d * H + 3] = 1.0f;
+        view.ingestLiveTap(taps, int(T), int(H), 201, "heat", 13, false, false);
+        view.ingestLiveTap(taps, int(T), int(H), 202, "engine", 14, false, false);
+        QCOMPARE(view.tokenCount(), 5);
+        QVERIFY(view.hasGhostFork());
+
+        // Paint Ghost Fork Ribbon + 3D Sculpt Handles cleanly
+        QImage img(800, 480, QImage::Format_ARGB32_Premultiplied);
+        {
+            QPainter p(&img);
+            view.paint(&p);
+        }
+        QVERIFY(!img.isNull());
+
+        // 5. Clearing pins clears global server locks cleanly
+        view.clearSculptPins();
+        QCOMPARE(view.sculptPins().size(), 0);
+        QCOMPARE(view.lockedPinCount(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(lockCalls == 2 && lastLockCleared, 2000);
+    }
 };
 
 QTEST_MAIN(LeChatonTests)

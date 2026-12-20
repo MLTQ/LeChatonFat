@@ -326,6 +326,9 @@ Item {
                         source: root.tapScopeRef
                         packPath: root.packPath
                         generationBusy: backend.liveActive
+                        apiBaseUrl: (backend.healthy && backend.modelLoaded)
+                            ? ("http://" + (backend.host === "0.0.0.0" ? "127.0.0.1" : backend.host) + ":" + backend.port)
+                            : ""
                         decodeEndpoint: (backend.healthy && backend.modelLoaded)
                             ? ("http://" + (backend.host === "0.0.0.0" ? "127.0.0.1" : backend.host) + ":" + backend.port + "/v1/xenobrane/decode_peak")
                             : ""
@@ -534,6 +537,16 @@ Item {
                                 tip: qsTr("Extract live multi-depth residuals and solve closed-form W_PK onto the Full Human Knowledge Xenobrane")
                                 onClicked: backend.fitXenobraneLive(250)
                             }
+
+                            // Active Global Locked Excitations / Ablations Indicator Pill
+                            XenoPill {
+                                visible: flight.lockedPinCount > 0
+                                text: "LOCKED: " + flight.lockedPinCount + " ×"
+                                active: true
+                                activeColor: "#fbbf24"
+                                tip: qsTr("Global locked concept excitations/ablations are active on every prompt — click to clear all sculpt pins & locks")
+                                onClicked: flight.clearSculptPins()
+                            }
                         }
                     }
 
@@ -616,8 +629,8 @@ Item {
                             }
                             Text {
                                 text: flight.fullStack
-                                    ? "Scroll: Scrub Full Stack · Ctrl+Scroll: Zoom · Hover Brane: Focus Spike"
-                                    : "Hover Brane: Focus Spike · Shift+Scroll: Scrub Layers · Click Spike: Pin ★"
+                                    ? "Scroll: Scrub Full Stack · Drag 3D Orb ↑/↓: Sculpt · Shift+Click: Drop Pin"
+                                    : "Hover: Focus Spike · Shift+Click: Drop Sculpt Pin · Drag 3D Orb ↑/↓"
                                 font.family: "monospace"
                                 font.pixelSize: 8
                                 color: "#9c7880"
@@ -768,6 +781,33 @@ Item {
                             font.pixelSize: 9
                             font.bold: true
                             color: "#f2c57c"
+                        }
+
+                        Rectangle { width: 1; height: 20; color: "#3d1f27" }
+
+                        XenoPill {
+                            text: flight.sculptMode === "impulse" ? "IMPULSE" : "SUSTAINED"
+                            active: true
+                            activeColor: flight.sculptMode === "impulse" ? "#a78bfa" : "#38bdf8"
+                            tip: qsTr("Toggle branch steering mode: SUSTAINED holds sculpted activation through the forked answer; IMPULSE injects only at the paused token")
+                            onClicked: flight.sculptMode = (flight.sculptMode === "impulse" ? "sustained" : "impulse")
+                        }
+
+                        XenoPill {
+                            text: flight.branchBusy ? "⑂ BRANCHING…" : "⑂ RE-RUN FROM TOK"
+                            active: flight.branchBusy || flight.sculptPins.length > 0
+                            activeColor: "#34d399"
+                            pillEnabled: flight.tokenCount > 0 && backend.healthy && backend.modelLoaded && !flight.branchBusy && !backend.liveActive
+                            tip: qsTr("Branch counterfactual inference from the paused token with active sculpted excitations/ablations (preserves original path as ghost trail)")
+                            onClicked: flight.runBranchFromCurrentToken()
+                        }
+
+                        XenoPill {
+                            visible: flight.hasGhostFork
+                            text: "CLR FORK"
+                            activeColor: "#38bdf8"
+                            tip: qsTr("Clear the translucent pre-branch ghost ribbon")
+                            onClicked: flight.clearGhostFork()
                         }
 
                         XenoPill {
@@ -932,14 +972,14 @@ Item {
                     }
                 }
 
-                // Card 2: Live 10,000-Concept Search & ★ Beacon
+                // Card 2: Concept Search, Free-Form Extraction, 3D Sculpting & Global Locks
                 Rectangle {
                     Layout.fillWidth: true
                     implicitHeight: searchCol.implicitHeight + 14
                     radius: root.cornerRadius
                     color: "#1c0e12"
                     border.width: 1
-                    border.color: "#3a1d25"
+                    border.color: flight.lockedPinCount > 0 ? "#b45309" : (flight.sculptPins.length > 0 ? "#25584a" : "#3a1d25")
 
                     ColumnLayout {
                         id: searchCol
@@ -952,7 +992,7 @@ Item {
                         RowLayout {
                             Layout.fillWidth: true
                             Text {
-                                text: "SEARCH " + (flight.conceptCount > 0 ? root.formatCount(flight.conceptCount) : "10,000") + " CONCEPTS"
+                                text: "SEARCH · SCULPT (" + (flight.conceptCount > 0 ? root.formatCount(flight.conceptCount) : "10K") + ")"
                                 font.family: "monospace"
                                 font.pixelSize: 9
                                 font.bold: true
@@ -960,12 +1000,17 @@ Item {
                             }
                             Item { Layout.fillWidth: true }
                             Text {
-                                visible: flight.pinnedConceptId >= 0
-                                text: "★ PINNED"
+                                visible: flight.sculptPins.length > 0
+                                text: "CLEAR PINS"
                                 font.family: "monospace"
                                 font.pixelSize: 8
                                 font.bold: true
-                                color: "#fde047"
+                                color: "#f87171"
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: flight.clearSculptPins()
+                                }
                             }
                         }
 
@@ -985,21 +1030,39 @@ Item {
                                 font.family: "monospace"
                                 font.pixelSize: 9
                                 color: "#f5eceb"
-                                placeholderText: qsTr("QCD, English Civil War, Noether…")
+                                placeholderText: qsTr("Any concept/phrase (Enter=extract)…")
                                 text: flight.searchQuery
                                 onTextEdited: flight.searchQuery = text
+                                onAccepted: {
+                                    if (text.trim().length > 0) {
+                                        if (backend.healthy && backend.modelLoaded) {
+                                            flight.extractConceptQuery(text);
+                                        } else if (flight.searchResults.length > 0) {
+                                            flight.addSculptPinFromConcept(flight.searchResults[0].id, 1.0);
+                                        }
+                                    }
+                                }
                                 background: Rectangle {
                                     radius: 3
                                     color: "#12080b"
                                     border.width: 1
-                                    border.color: searchField.activeFocus ? "#38bdf8" : "#3d1f27"
+                                    border.color: searchField.activeFocus ? "#34d399" : "#3d1f27"
                                 }
                             }
 
                             XenoPill {
+                                text: flight.extractBusy ? "…" : "EXTRACT"
+                                active: flight.extractBusy || searchField.text.trim().length > 0
+                                activeColor: "#34d399"
+                                pillEnabled: searchField.text.trim().length > 0 && backend.healthy && backend.modelLoaded && !flight.extractBusy
+                                tip: qsTr("Extract exact 3072-D concept direction from model, rank Top-N nearest concepts, and place a draggable 3D sculpt handle")
+                                onClicked: flight.extractConceptQuery(searchField.text)
+                            }
+
+                            XenoPill {
                                 text: "×"
-                                visible: flight.searchQuery.length > 0 || flight.pinnedConceptId >= 0
-                                tip: qsTr("Clear search & unpin ★ beacon")
+                                visible: flight.searchQuery.length > 0 || flight.pinnedConceptId >= 0 || flight.extractedMatches.length > 0
+                                tip: qsTr("Clear search, extracted matches & ★ beacon")
                                 onClicked: {
                                     searchField.text = "";
                                     flight.clearSearch();
@@ -1007,10 +1070,94 @@ Item {
                             }
                         }
 
+                        // Extracted Free-Form Query + Top-N Nearest 10K Concept Matches
                         ListView {
                             Layout.fillWidth: true
-                            visible: flight.searchResults.length > 0
-                            Layout.preferredHeight: Math.min(92, flight.searchResults.length * 22)
+                            visible: flight.extractedMatches.length > 0
+                            Layout.preferredHeight: Math.min(92, flight.extractedMatches.length * 22)
+                            clip: true
+                            spacing: 2
+                            model: flight.extractedMatches
+
+                            delegate: Rectangle {
+                                required property var modelData
+                                readonly property bool isExact: !!modelData.isExtracted
+                                readonly property bool isPinned: !isExact && flight.pinnedConceptId === modelData.id
+                                width: ListView.view.width
+                                height: 20
+                                radius: 3
+                                color: isExact ? "#122620" : (isPinned ? "#2e161d" : (emMa.containsMouse ? "#251117" : "#14090c"))
+                                border.width: 1
+                                border.color: isExact ? "#34d399" : (isPinned ? "#fde047" : "#351b22")
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 5
+                                    anchors.rightMargin: 3
+                                    spacing: 4
+
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: (isExact ? "⊕ " : (isPinned ? "★ " : "")) + modelData.name
+                                        font.family: "monospace"
+                                        font.pixelSize: 9
+                                        font.bold: isExact || isPinned
+                                        color: isExact ? "#6ee7b7" : (isPinned ? "#fef08a" : "#ebd8db")
+                                        elide: Text.ElideRight
+                                    }
+                                    Text {
+                                        text: isExact ? "3072-D" : ((Number(modelData.cos) >= 0 ? "+" : "") + Number(modelData.cos).toFixed(2))
+                                        font.family: "monospace"
+                                        font.pixelSize: 8
+                                        color: modelData.color
+                                    }
+                                    Rectangle {
+                                        width: 18; height: 15; radius: 3
+                                        color: emAddMa.containsMouse ? "#1e4b3c" : "#162d26"
+                                        border.width: 1
+                                        border.color: "#34d399"
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "+"
+                                            font.family: "monospace"
+                                            font.pixelSize: 9
+                                            font.bold: true
+                                            color: "#6ee7b7"
+                                        }
+                                        MouseArea {
+                                            id: emAddMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: {
+                                                if (isExact) flight.addSculptPinFromExtracted(1.0);
+                                                else flight.addSculptPinFromConcept(modelData.id, 1.0);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: emMa
+                                    anchors.fill: parent
+                                    anchors.rightMargin: 22
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onEntered: if (!isExact) flight.hoveredConceptId = modelData.id
+                                    onExited: if (!isExact && flight.hoveredConceptId === modelData.id) flight.hoveredConceptId = -1
+                                    onClicked: {
+                                        if (isExact) flight.addSculptPinFromExtracted(1.0);
+                                        else flight.pinnedConceptId = modelData.id;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Instant 10K Atlas Substring Search Results (with + quick-sculpt handle button)
+                        ListView {
+                            Layout.fillWidth: true
+                            visible: flight.extractedMatches.length === 0 && flight.searchResults.length > 0
+                            Layout.preferredHeight: Math.min(86, flight.searchResults.length * 22)
                             clip: true
                             spacing: 2
                             model: flight.searchResults
@@ -1028,7 +1175,7 @@ Item {
                                 RowLayout {
                                     anchors.fill: parent
                                     anchors.leftMargin: 5
-                                    anchors.rightMargin: 5
+                                    anchors.rightMargin: 3
                                     spacing: 4
 
                                     Text {
@@ -1046,13 +1193,35 @@ Item {
                                         font.pixelSize: 8
                                         color: modelData.color
                                         elide: Text.ElideRight
-                                        Layout.maximumWidth: 96
+                                        Layout.maximumWidth: 74
+                                    }
+                                    Rectangle {
+                                        width: 18; height: 15; radius: 3
+                                        color: shAddMa.containsMouse ? "#1e4b3c" : "#162d26"
+                                        border.width: 1
+                                        border.color: "#34d399"
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: "+"
+                                            font.family: "monospace"
+                                            font.pixelSize: 9
+                                            font.bold: true
+                                            color: "#6ee7b7"
+                                        }
+                                        MouseArea {
+                                            id: shAddMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: flight.addSculptPinFromConcept(modelData.id, 1.0)
+                                        }
                                     }
                                 }
 
                                 MouseArea {
                                     id: shMa
                                     anchors.fill: parent
+                                    anchors.rightMargin: 22
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
                                     onEntered: flight.hoveredConceptId = modelData.id
@@ -1060,6 +1229,152 @@ Item {
                                     onClicked: flight.pinnedConceptId = modelData.id
                                 }
                             }
+                        }
+
+                        // Active 3D Sculpt Handles & Global Lock Controls
+                        ListView {
+                            Layout.fillWidth: true
+                            visible: flight.sculptPins.length > 0
+                            Layout.preferredHeight: Math.min(132, flight.sculptPins.length * 44)
+                            clip: true
+                            spacing: 4
+                            model: flight.sculptPins
+
+                            delegate: Rectangle {
+                                required property var modelData
+                                property real liveStr: Number(modelData.strength)
+                                readonly property bool isPos: liveStr > 0.04
+                                readonly property bool isNeg: liveStr < -0.04
+                                readonly property bool isLocked: !!modelData.locked
+                                readonly property color pinCol: isPos
+                                    ? (isLocked ? "#fbbf24" : "#34d399")
+                                    : (isNeg ? (isLocked ? "#c084fc" : "#818cf8") : "#cbd5e1")
+                                width: ListView.view.width
+                                height: 40
+                                radius: 4
+                                color: isLocked ? "#221417" : "#14090c"
+                                border.width: 1
+                                border.color: isLocked ? pinCol : "#3a2229"
+
+                                Connections {
+                                    target: flight
+                                    function onSculptPinStrengthChanged(pinId, strength) {
+                                        if (pinId === modelData.id && !pinSlider.pressed) {
+                                            liveStr = strength;
+                                        }
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 6
+                                    anchors.rightMargin: 5
+                                    anchors.topMargin: 3
+                                    anchors.bottomMargin: 2
+                                    spacing: 1
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 4
+                                        Text {
+                                            text: isNeg ? "▼" : (isPos ? "▲" : "·")
+                                            font.family: "monospace"
+                                            font.pixelSize: 9
+                                            font.bold: true
+                                            color: pinCol
+                                        }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: modelData.label
+                                            font.family: "monospace"
+                                            font.pixelSize: 9
+                                            font.bold: true
+                                            color: "#f5eceb"
+                                            elide: Text.ElideRight
+                                        }
+                                        Text {
+                                            text: (liveStr >= 0 ? "+" : "") + liveStr.toFixed(1)
+                                            font.family: "monospace"
+                                            font.pixelSize: 9
+                                            font.bold: true
+                                            color: pinCol
+                                        }
+                                        Rectangle {
+                                            height: 16
+                                            width: lkTxt.implicitWidth + 8
+                                            radius: 3
+                                            color: isLocked ? Qt.rgba(pinCol.r, pinCol.g, pinCol.b, 0.25) : "#1d0f13"
+                                            border.width: 1
+                                            border.color: isLocked ? pinCol : "#4a2731"
+                                            Text {
+                                                id: lkTxt
+                                                anchors.centerIn: parent
+                                                text: isLocked ? "LOCKED" : "LOCK"
+                                                font.family: "monospace"
+                                                font.pixelSize: 8
+                                                font.bold: isLocked
+                                                color: isLocked ? pinCol : "#b895a0"
+                                            }
+                                            MouseArea {
+                                                id: lkMa
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: flight.toggleSculptPinLock(modelData.id)
+                                            }
+                                            ToolTip.visible: lkMa.containsMouse
+                                            ToolTip.text: qsTr("Pin globally: (+) forces model to obsess on topic, (-) surgically blinds model to topic across all prompts")
+                                        }
+                                        Text {
+                                            text: "×"
+                                            font.family: "monospace"
+                                            font.pixelSize: 10
+                                            font.bold: true
+                                            color: "#9c7880"
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: flight.removeSculptPin(modelData.id)
+                                            }
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 4
+                                        Text { text: "⊘"; font.family: "monospace"; font.pixelSize: 8; color: "#818cf8" }
+                                        Slider {
+                                            id: pinSlider
+                                            Layout.fillWidth: true
+                                            implicitHeight: 16
+                                            from: -1.8
+                                            to: 2.0
+                                            stepSize: 0.1
+                                            value: liveStr
+                                            onMoved: {
+                                                liveStr = value;
+                                                flight.setSculptPinStrength(modelData.id, value, false);
+                                            }
+                                            onPressedChanged: {
+                                                if (!pressed) {
+                                                    flight.setSculptPinStrength(modelData.id, liveStr, true);
+                                                }
+                                            }
+                                        }
+                                        Text { text: "▲"; font.family: "monospace"; font.pixelSize: 8; color: "#34d399" }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            visible: flight.sculptStatus.length > 0
+                            text: flight.sculptStatus
+                            font.family: "monospace"
+                            font.pixelSize: 8
+                            color: "#6ee7b7"
+                            elide: Text.ElideRight
                         }
                     }
                 }
@@ -1143,6 +1458,29 @@ Item {
                                             font.pixelSize: 9
                                             color: barCol
                                         }
+                                        Rectangle {
+                                            width: 16; height: 14; radius: 3
+                                            color: mrAddMa.containsMouse ? "#1e4b3c" : "#162620"
+                                            border.width: 1
+                                            border.color: mrAddMa.containsMouse ? "#34d399" : "#2e5447"
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "+"
+                                                font.family: "monospace"
+                                                font.pixelSize: 9
+                                                font.bold: true
+                                                color: "#6ee7b7"
+                                            }
+                                            MouseArea {
+                                                id: mrAddMa
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: flight.addSculptPinFromConcept(modelData.id, 1.0)
+                                            }
+                                            ToolTip.visible: mrAddMa.containsMouse
+                                            ToolTip.text: qsTr("Add draggable 3D sculpt handle for this concept (drag ↑ excite / ↓ ablate)")
+                                        }
                                     }
 
                                     // Resonance bar
@@ -1164,6 +1502,7 @@ Item {
 
                                 MouseArea {
                                     anchors.fill: parent
+                                    anchors.rightMargin: 20
                                     hoverEnabled: true
                                     cursorShape: Qt.PointingHandCursor
                                     onEntered: flight.hoveredConceptId = modelData.id

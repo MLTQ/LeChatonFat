@@ -30,7 +30,9 @@ struct SteeringSpec {
   int layer_end = 28;
   std::uint32_t stream_mask = 0x7u;  // 3-stream Wide Residual bitmask (S0=1, S1=2, S2=4)
   bool rms_distributed = false;
-  std::vector<float> vector;     // [H] (3072) unit-RMS direction
+  bool directional_ablate = false;   // When true: strip positive projection along unit-L2 vector via ablate_beta
+  float ablate_beta = 0.0f;          // Orthogonal projection removal factor (0 = derive from -strength)
+  std::vector<float> vector;         // [H] (3072) unit-RMS direction (or unit-L2 when directional_ablate)
 };
 
 enum class TapPoolMode {
@@ -112,6 +114,17 @@ struct PeakDecodeResult {
   double prefill_ms = 0.0;
   double decode_ms = 0.0;
   bool reused_prefix = false;
+};
+
+// Counterfactual branch-and-steer hook for live Xenobrane concept sculpting:
+// Prefills tokens [0..N-2] cleanly under `base_specs` (suppressing duplicate prefill ITAP packets
+// so the desktop viewer keeps the original prefix intact), injects `branch_specs` at the paused
+// branch token N-1, and either holds them (`impulse_only=false`) or releases them (`impulse_only=true`).
+struct BranchSteerOptions {
+  std::vector<SteeringSpec> base_specs;
+  std::vector<SteeringSpec> branch_specs;
+  bool impulse_only = false;
+  bool suppress_prefill_taps = true;
 };
 
 // Full C++20/CUDA inference engine for Mistral 5 ("NemoChonk"):
@@ -227,7 +240,8 @@ class NemoChonkRuntime {
       std::int32_t eos_id,
       const std::function<bool(std::int32_t)>& on_token,
       GenerateStats* out_stats = nullptr,
-      const std::function<void(int, int)>& on_prefill = nullptr);
+      const std::function<void(int, int)>& on_prefill = nullptr,
+      const BranchSteerOptions* branch_steer = nullptr);
 
  private:
   static constexpr int kMaxBatch = 4;
@@ -351,10 +365,17 @@ class NemoChonkRuntime {
   std::vector<int> tap_blocks_ = {4, 9, 14, 19, 24, 29, 34, 39};
 
   // Live Affect Lab 3-stream Wide Residual steering table ([num_blocks, num_res, H] FP32)
+  // + Directional Ablation table (up to kMaxAblate pinned suppressed concept directions)
+  static constexpr int kMaxAblate = 16;
   float* d_steer_table_ = nullptr;
+  float* d_ablate_vecs_ = nullptr;         // [kMaxAblate * H] FP32 unit-L2 directions
+  float* d_ablate_betas_ = nullptr;        // [kMaxAblate] FP32 projection factors (>0)
+  std::uint32_t* d_ablate_smasks_ = nullptr;  // [kMaxAblate] uint32 stream masks
   float* d_patch_vec_ = nullptr;   // [H] FP32 unit-RMS Patchscopes/SelfIE injection vector
   bool suppress_taps_ = false;     // Temporarily suppress live ITAP emissions during internal probes
   std::vector<std::uint8_t> steer_block_active_;
+  std::vector<std::uint32_t> ablate_block_mask_;
+  int active_ablate_count_ = 0;
   bool has_active_steering_ = false;
   int active_steering_count_ = 0;
 

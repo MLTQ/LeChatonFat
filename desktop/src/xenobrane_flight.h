@@ -4,6 +4,7 @@
 #include <QElapsedTimer>
 #include <QHash>
 #include <QImage>
+#include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QPointF>
@@ -42,6 +43,7 @@ class XenobraneFlightItem : public QQuickPaintedItem {
     Q_PROPERTY(TapScopeItem *source READ source WRITE setSource NOTIFY sourceChanged)
 #endif
     Q_PROPERTY(QString packPath READ packPath WRITE setPackPath NOTIFY packPathChanged)
+    Q_PROPERTY(QString apiBaseUrl READ apiBaseUrl WRITE setApiBaseUrl NOTIFY apiBaseUrlChanged)
     Q_PROPERTY(QString decodeEndpoint READ decodeEndpoint WRITE setDecodeEndpoint NOTIFY decodeEndpointChanged)
     Q_PROPERTY(bool selfIeEnabled READ selfIeEnabled WRITE setSelfIeEnabled NOTIFY viewChanged)
     Q_PROPERTY(bool generationBusy READ generationBusy WRITE setGenerationBusy NOTIFY viewChanged)
@@ -93,6 +95,16 @@ class XenobraneFlightItem : public QQuickPaintedItem {
     Q_PROPERTY(QVariantList searchResults READ searchResults NOTIFY searchChanged)
     Q_PROPERTY(int pinnedConceptId READ pinnedConceptId WRITE setPinnedConceptId NOTIFY viewChanged)
 
+    // Interactive Concept Sculpting, Locked Excitations/Ablations & Counterfactual Branch-Steer
+    Q_PROPERTY(QVariantList extractedMatches READ extractedMatches NOTIFY sculptChanged)
+    Q_PROPERTY(QVariantList sculptPins READ sculptPins NOTIFY sculptPinsChanged)
+    Q_PROPERTY(int lockedPinCount READ lockedPinCount NOTIFY sculptChanged)
+    Q_PROPERTY(QString sculptMode READ sculptMode WRITE setSculptMode NOTIFY sculptChanged)
+    Q_PROPERTY(bool extractBusy READ extractBusy NOTIFY sculptChanged)
+    Q_PROPERTY(bool branchBusy READ branchBusy NOTIFY sculptChanged)
+    Q_PROPERTY(bool hasGhostFork READ hasGhostFork NOTIFY sculptChanged)
+    Q_PROPERTY(QString sculptStatus READ sculptStatus NOTIFY sculptChanged)
+
 public:
     static constexpr int kMaxTaps = 40;
 
@@ -108,6 +120,9 @@ public:
 
     QString packPath() const { return m_packPath; }
     void setPackPath(const QString &path);
+
+    QString apiBaseUrl() const { return m_apiBaseUrl; }
+    void setApiBaseUrl(const QString &url);
 
     QString decodeEndpoint() const { return m_decodeEndpoint; }
     void setDecodeEndpoint(const QString &url);
@@ -206,6 +221,16 @@ public:
     int pinnedConceptId() const { return m_pinnedConceptId; }
     void setPinnedConceptId(int conceptId);
 
+    QVariantList extractedMatches() const { return m_extractedMatches; }
+    QVariantList sculptPins() const;
+    int lockedPinCount() const;
+    QString sculptMode() const { return m_sculptMode; }
+    void setSculptMode(const QString &mode);
+    bool extractBusy() const { return m_extractReply != nullptr; }
+    bool branchBusy() const { return m_branchReply != nullptr; }
+    bool hasGhostFork() const { return !m_ghostRibbon.empty() && m_branchStepIdx >= 0; }
+    QString sculptStatus() const { return m_sculptStatus; }
+
     Q_INVOKABLE void reloadPack();
     Q_INVOKABLE void toggleWrapGlobe();
     Q_INVOKABLE void setCameraPreset(const QString &preset);
@@ -216,6 +241,17 @@ public:
     Q_INVOKABLE void jumpToToken(int idx);
     Q_INVOKABLE void clearFlight();
     Q_INVOKABLE void clearSearch();
+
+    // Concept Sculpting, Global Excitation/Ablation Locking & Counterfactual Branching
+    Q_INVOKABLE void extractConceptQuery(const QString &queryText);
+    Q_INVOKABLE void addSculptPinFromConcept(int conceptId, double initialStrength = 1.0);
+    Q_INVOKABLE void addSculptPinFromExtracted(double initialStrength = 1.0);
+    Q_INVOKABLE void setSculptPinStrength(const QString &pinId, double strength, bool commitLock = true);
+    Q_INVOKABLE void toggleSculptPinLock(const QString &pinId);
+    Q_INVOKABLE void removeSculptPin(const QString &pinId);
+    Q_INVOKABLE void clearSculptPins();
+    Q_INVOKABLE void clearGhostFork();
+    Q_INVOKABLE void runBranchFromCurrentToken();
 
 public slots:
     // Direct ingestion slot for live multi-depth taps [numTaps * H] FP32
@@ -228,6 +264,7 @@ signals:
     void sourceChanged();
 #endif
     void packPathChanged();
+    void apiBaseUrlChanged();
     void decodeEndpointChanged();
     void accentColorChanged();
     void packChanged();
@@ -236,6 +273,9 @@ signals:
     void flightTokensChanged();
     void hoverChanged();
     void searchChanged();
+    void sculptChanged();
+    void sculptPinsChanged();
+    void sculptPinStrengthChanged(const QString &pinId, double strength);
 
 protected:
     void hoverMoveEvent(QHoverEvent *event) override;
@@ -343,6 +383,25 @@ private:
         int layerIdx = -1;
     };
 
+    struct SculptPin {
+        QString id;
+        QString label;
+        int conceptId = -1;
+        float lon = 0.f;
+        float lat = 0.f;
+        QColor color{"#34d399"};
+        float strength = 1.0f;
+        bool locked = false;
+        bool hasNativeVec = false;
+        std::array<float, 64> z64{};
+        std::vector<float> steerVec;   // [H] zero-centered contrastive direction
+        // Screen-space 3D handle hit geometry (updated during paint)
+        QPointF baseScr;
+        QPointF handleScr;
+        QRectF pillRect;
+        bool handleVisible = false;
+    };
+
     void initUnitGrids();
     void loadPackFile();
     void ensureKernel(float deg);
@@ -375,6 +434,14 @@ private:
                                 int primaryId, const std::vector<LocalSpikeHit> &cluster,
                                 float localSpikeH, bool fromCanvas);
 
+    // Concept Sculpting, Locked Excitations/Ablations & Counterfactual Branch helpers
+    QString resolvedApiBaseUrl() const;
+    std::vector<float> buildContrastiveVecFromZ64(const float z64[64]);
+    QJsonObject serializeSculptPinJson(const SculptPin &pin) const;
+    void syncSculptLocksToServer(bool forceClear = false);
+    int hitTestSculptHandle(const QPointF &pos) const;
+    void drawSculptHandles(QPainter *painter, int W, int H, float wEase);
+
     // 3D math & fast z-buffered rasterizer helpers
     void mapWorldPos(float lonN, float latN, float h, float yOff, float hScale, float wAmt,
                      float &wx, float &wy, float &wz) const;
@@ -390,6 +457,7 @@ private:
     QPointer<TapScopeItem> m_source;
 #endif
     QString m_packPath;
+    QString m_apiBaseUrl;
     QString m_decodeEndpoint;
     bool m_selfIeEnabled = true;
     QColor m_accent = QColor("#cf3c4e");
@@ -513,6 +581,34 @@ private:
     int m_pendingPeakPrimaryId = -1;
     bool m_pendingPeakSub = false;
     std::vector<LocalSpikeHit> m_pendingPeakCluster;
+
+    // Interactive Concept Sculpting, Locked Excitations/Ablations & Counterfactual Branch-Steer
+    static constexpr double kSculptMinStrength = -1.8;
+    static constexpr double kSculptMaxStrength = 2.0;
+    std::vector<SculptPin> m_sculptPins;
+    int m_nextSculptId = 1;
+    QString m_sculptMode = QStringLiteral("sustained");
+    QString m_sculptStatus;
+    bool m_sculptPreviewActive = false;
+    int m_draggingPinIdx = -1;
+    int m_hoveredPinIdx = -1;
+    double m_dragPinStartStrength = 0.0;
+    // Most recent free-form extracted concept (via POST /v1/xenobrane/extract)
+    bool m_hasLastExtracted = false;
+    QString m_lastExtractedLabel;
+    float m_lastExtractedLon = 0.f;
+    float m_lastExtractedLat = 0.f;
+    std::array<float, 64> m_lastExtractedZ64{};
+    std::vector<float> m_lastExtractedVec;
+    QVariantList m_extractedMatches;
+    // Counterfactual ghost fork trajectory
+    int m_branchStepIdx = -1;
+    QString m_branchSummary;
+    std::vector<std::vector<std::array<float, 3>>> m_ghostRibbon;  // [origStepIdx][tapIdx] unit3
+    // Async network replies for extract, sculpt_locks, and branch_steer
+    QPointer<QNetworkReply> m_extractReply;
+    QPointer<QNetworkReply> m_lockReply;
+    QPointer<QNetworkReply> m_branchReply;
 
     QTimer m_timer;
 };

@@ -254,6 +254,17 @@ XenobraneFlightItem::XenobraneFlightItem(QQuickItem *parent)
 
 XenobraneFlightItem::~XenobraneFlightItem() {
     clearPeakDecodeState();
+    auto abortReply = [](QPointer<QNetworkReply> &r) {
+        if (r) {
+            r->disconnect();
+            r->abort();
+            r->deleteLater();
+            r = nullptr;
+        }
+    };
+    abortReply(m_extractReply);
+    abortReply(m_lockReply);
+    abortReply(m_branchReply);
 }
 
 void XenobraneFlightItem::initUnitGrids() {
@@ -292,6 +303,26 @@ void XenobraneFlightItem::setPackPath(const QString &path) {
     m_packPath = path;
     emit packPathChanged();
     loadPackFile();
+}
+
+void XenobraneFlightItem::setApiBaseUrl(const QString &url) {
+    QString trimmed = url.trimmed();
+    while (trimmed.endsWith('/')) trimmed.chop(1);
+    if (m_apiBaseUrl == trimmed) return;
+    m_apiBaseUrl = trimmed;
+    emit apiBaseUrlChanged();
+    if (!m_apiBaseUrl.isEmpty() && lockedPinCount() > 0) {
+        syncSculptLocksToServer();
+    }
+}
+
+QString XenobraneFlightItem::resolvedApiBaseUrl() const {
+    if (!m_apiBaseUrl.isEmpty()) return m_apiBaseUrl;
+    QString ep = m_decodeEndpoint.trimmed();
+    const int idx = ep.indexOf(QStringLiteral("/v1/"));
+    if (idx > 0) return ep.left(idx);
+    while (ep.endsWith('/')) ep.chop(1);
+    return ep;
 }
 
 void XenobraneFlightItem::setDecodeEndpoint(const QString &url) {
@@ -596,7 +627,7 @@ void XenobraneFlightItem::loadPackFile() {
         }
     }
 
-    // Reset flight steps & hover state when switching packs
+    // Reset flight steps, sculpt handles, ghost fork & hover state when switching packs
     clearPeakDecodeState();
     m_tapPinv.assign(T, {});
     m_liveFrameDirty = false;
@@ -613,6 +644,16 @@ void XenobraneFlightItem::loadPackFile() {
     m_hoverSpikes.clear();
     m_hoverConcepts.clear();
     m_hoverText.clear();
+    m_sculptPins.clear();
+    m_extractedMatches.clear();
+    m_hasLastExtracted = false;
+    m_sculptPreviewActive = false;
+    m_draggingPinIdx = -1;
+    m_hoveredPinIdx = -1;
+    m_ghostRibbon.clear();
+    m_branchStepIdx = -1;
+    m_branchSummary.clear();
+    m_sculptStatus.clear();
 
     // Precompute <=512 stratified landmark concept indices for fast O(512) token-ribbon attractor updates
     m_attrLandmarks.clear();
@@ -650,6 +691,8 @@ void XenobraneFlightItem::loadPackFile() {
     emit packChanged();
     emit viewChanged();
     emit hoverChanged();
+    emit sculptPinsChanged();
+    emit sculptChanged();
     update();
 }
 
@@ -948,6 +991,12 @@ void XenobraneFlightItem::ingestLiveTap(const std::vector<float> &tapsNxH, int n
         clearPeakDecodeState();
         m_steps.clear();
         m_playT = 0.0;
+        if (!m_ghostRibbon.empty() || m_branchStepIdx >= 0) {
+            m_ghostRibbon.clear();
+            m_branchStepIdx = -1;
+            m_branchSummary.clear();
+            emit sculptChanged();
+        }
     }
     m_lastIngestedPos = pos;
 
@@ -1034,6 +1083,11 @@ void XenobraneFlightItem::ingestLiveTap(const std::vector<float> &tapsNxH, int n
     if (static_cast<int>(m_steps.size()) > kMaxSteps) {
         m_steps.pop_front();
         m_playT = std::max(0.0, m_playT - 1.0);
+        if (m_branchStepIdx > 0) --m_branchStepIdx;
+        else if (m_branchStepIdx == 0) {
+            m_ghostRibbon.clear();
+            m_branchStepIdx = -1;
+        }
     }
 
     // Coalesce expensive 10K-concept kernel sync + 120-item QML token ribbon rebuilds during 70+ tok/s streaming!
@@ -1208,6 +1262,32 @@ void XenobraneFlightItem::syncFrame(bool forceUi) {
         for (int g = 0; g < kNGrid; ++g) {
             m_curZAct[g] = m_curZCan[g] * 0.46f;
         }
+        // Live 0 ms terrain sculpt preview even while idle (for setting up global LOCK excitations/ablations!)
+        if (m_sculptPreviewActive && !m_sculptPins.empty()) {
+            const float invSig2 = 1.f / (2.f * 0.14f * 0.14f);
+            for (const auto &pin : m_sculptPins) {
+                if (std::abs(pin.strength) < 0.03f) continue;
+                const float s = clampf(pin.strength, float(kSculptMinStrength), float(kSculptMaxStrength));
+                const float amp = (s > 0.f) ? (0.24f * s) : (0.18f * s);
+                for (int j = 0; j < kNLat; ++j) {
+                    const float latN = -1.f + (2.f * float(j)) / float(kNLat - 1);
+                    const float dLat = latN - pin.lat;
+                    const float dLat2 = dLat * dLat;
+                    if (dLat2 > 0.25f) continue;
+                    const int row = j * kNLon;
+                    for (int i = 0; i < kNLon; ++i) {
+                        const float lonN = -1.f + (2.f * float(i)) / float(kNLon - 1);
+                        float dLon = std::abs(lonN - pin.lon);
+                        if (dLon > 1.f) dLon = 2.f - dLon;
+                        const float d2 = dLon * dLon + dLat2;
+                        if (d2 > 0.25f) continue;
+                        const float bump = amp * std::exp(-d2 * invSig2);
+                        m_curZAct[static_cast<std::size_t>(row + i)] =
+                            clampf(m_curZAct[static_cast<std::size_t>(row + i)] + bump, 0.f, 1.08f);
+                    }
+                }
+            }
+        }
         if (nL > 1) {
             std::vector<float> idleCoarse(kCoarseGrid);
             for (int g = 0; g < kCoarseGrid; ++g) idleCoarse[g] = m_coarseCan[g] * 0.52f;
@@ -1286,6 +1366,26 @@ void XenobraneFlightItem::syncFrame(bool forceUi) {
     // 1. Active scrubbed layer L(d) -> coarse 64x32 + bicubic 120x60 solid 3D brane + Top-10
     float curZ[64];
     sampleZ64(clampedT, clampedD, curZ);
+    if (m_sculptPreviewActive && !m_sculptPins.empty()) {
+        for (const auto &pin : m_sculptPins) {
+            if (std::abs(pin.strength) < 0.03f) continue;
+            const float s = clampf(pin.strength, float(kSculptMinStrength), float(kSculptMaxStrength));
+            if (s > 0.f) {
+                const float w = 0.25f * s;
+                for (int k = 0; k < 64; ++k) curZ[k] += w * pin.z64[static_cast<std::size_t>(k)];
+            } else {
+                float dot = 0.f;
+                for (int k = 0; k < 64; ++k) dot += curZ[k] * pin.z64[static_cast<std::size_t>(k)];
+                const float beta = clampf(-s, 0.f, 1.85f);
+                const float proj = std::max(0.f, dot) * beta + 0.14f * (-s);
+                for (int k = 0; k < 64; ++k) curZ[k] -= proj * pin.z64[static_cast<std::size_t>(k)];
+            }
+        }
+        float zSq = 0.f;
+        for (int k = 0; k < 64; ++k) zSq += curZ[k] * curZ[k];
+        const float invZ = 1.f / std::max(1e-8f, std::sqrt(zSq));
+        for (int k = 0; k < 64; ++k) curZ[k] *= invZ;
+    }
     evalZ64ToCoarse(curZ, m_coarseAct, true);
     upsampleBicubic(m_coarseAct, kCoarseLon, kCoarseLat, m_curZAct, kNLon, kNLat);
 
@@ -1596,6 +1696,11 @@ void XenobraneFlightItem::setPinnedConceptId(int conceptId) {
 void XenobraneFlightItem::clearSearch() {
     m_searchQuery.clear();
     m_searchResults.clear();
+    if (!m_extractedMatches.isEmpty()) {
+        m_extractedMatches.clear();
+        m_hasLastExtracted = false;
+        emit sculptChanged();
+    }
     if (m_pinnedConceptId != -1) {
         m_pinnedConceptId = -1;
         emit viewChanged();
@@ -1658,7 +1763,11 @@ void XenobraneFlightItem::clearFlight() {
     m_playingOrbit = false;
     m_playT = 0.0;
     m_flightTokens.clear();
+    m_ghostRibbon.clear();
+    m_branchStepIdx = -1;
+    m_branchSummary.clear();
     emit flightTokensChanged();
+    emit sculptChanged();
     syncFrame(true);
     update();
 }
@@ -1735,7 +1844,7 @@ void XenobraneFlightItem::tickAnimation() {
     }
     if (!needUpdate) {
         const bool hasPulse = (m_pinnedConceptId >= 0 || m_hoverSurfaceValid || m_sidebarHoverId >= 0 ||
-                               (m_showRibbon && !m_steps.empty()));
+                               !m_sculptPins.empty() || (m_showRibbon && !m_steps.empty()));
         // Keep pulsing rings smooth at ~30 FPS (or ~20 FPS while generating) without saturating CPU!
         if (hasPulse) {
             const int tickPhase = int(std::round(m_animSec / dt));
@@ -2512,13 +2621,754 @@ void XenobraneFlightItem::refreshHoverTextFromPeakCache() {
                       .arg(c.name);
 }
 
+// ── Interactive Concept Sculpting, Locked Excitations/Ablations & Counterfactual Branch-Steer ───
+
+QVariantList XenobraneFlightItem::sculptPins() const {
+    QVariantList out;
+    out.reserve(static_cast<int>(m_sculptPins.size()));
+    for (const auto &p : m_sculptPins) {
+        QVariantMap m;
+        m["id"] = p.id;
+        m["label"] = p.label;
+        m["conceptId"] = p.conceptId;
+        m["strength"] = double(p.strength);
+        m["locked"] = p.locked;
+        m["native"] = p.hasNativeVec;
+        m["color"] = p.color.name();
+        out.push_back(m);
+    }
+    return out;
+}
+
+int XenobraneFlightItem::lockedPinCount() const {
+    int n = 0;
+    for (const auto &p : m_sculptPins) {
+        if (p.locked && std::abs(p.strength) >= 0.05f) ++n;
+    }
+    return n;
+}
+
+void XenobraneFlightItem::setSculptMode(const QString &mode) {
+    const QString norm = (mode.trimmed().toLower() == QStringLiteral("impulse"))
+                             ? QStringLiteral("impulse")
+                             : QStringLiteral("sustained");
+    if (m_sculptMode == norm) return;
+    m_sculptMode = norm;
+    emit sculptChanged();
+}
+
+std::vector<float> XenobraneFlightItem::buildContrastiveVecFromZ64(const float z64[64]) {
+    if (!m_pack) return {};
+    const auto &pk = *m_pack;
+    const int dAnchor = semanticAnchorTap();
+    ensureTapPinv(dAnchor);
+    const int H = pk.hiddenDim;
+    if (dAnchor < 0 || dAnchor >= static_cast<int>(m_tapPinv.size()) ||
+        static_cast<int>(m_tapPinv[static_cast<std::size_t>(dAnchor)].size()) != 64 * H) {
+        return {};
+    }
+    const float *muT = pk.muT.data() + static_cast<std::size_t>(dAnchor) * 64;
+    const float *pinv = m_tapPinv[static_cast<std::size_t>(dAnchor)].data();
+    float zc[64];
+    for (int k = 0; k < 64; ++k) zc[k] = z64[k] - muT[k];
+
+    // Pure zero-centered contrastive direction: delta_h = (z - mu_T) @ W_PK^+
+    std::vector<float> out(static_cast<std::size_t>(H), 0.f);
+    for (int k = 0; k < 64; ++k) {
+        const float zk = zc[k];
+        const float *pRow = pinv + static_cast<std::size_t>(k) * H;
+        for (int i = 0; i < H; ++i) {
+            out[static_cast<std::size_t>(i)] += zk * pRow[i];
+        }
+    }
+    double sq = 0.0;
+    for (int i = 0; i < H; ++i) {
+        sq += double(out[static_cast<std::size_t>(i)]) * double(out[static_cast<std::size_t>(i)]);
+    }
+    const double rms = std::sqrt(sq / double(H) + 1e-12);
+    if (rms < 1e-7) return {};
+    const float invRms = float(1.0 / rms);
+    for (float &v : out) v *= invRms;
+    return out;
+}
+
+QJsonObject XenobraneFlightItem::serializeSculptPinJson(const SculptPin &pin) const {
+    QJsonObject obj;
+    obj["id"] = pin.id;
+    obj["label"] = pin.label;
+    obj["strength"] = double(pin.strength);
+    obj["layer_start"] = 16;
+    obj["layer_end"] = 28;
+    obj["ablate_negative"] = true;
+    QByteArray raw(static_cast<int>(pin.steerVec.size() * sizeof(std::uint16_t)), Qt::Uninitialized);
+    auto *dst16 = reinterpret_cast<std::uint16_t *>(raw.data());
+    for (std::size_t i = 0; i < pin.steerVec.size(); ++i) {
+        dst16[i] = f32ToF16Bits(pin.steerVec[i]);
+    }
+    obj["vec_f16_b64"] = QString::fromLatin1(raw.toBase64());
+    return obj;
+}
+
+void XenobraneFlightItem::extractConceptQuery(const QString &queryText) {
+    const QString q = queryText.trimmed();
+    if (!m_pack || q.isEmpty()) return;
+    const QString base = resolvedApiBaseUrl();
+    if (base.isEmpty()) {
+        m_sculptStatus = QStringLiteral("Server offline — click + on any 10K search result for instant W_PK^+ sculpt");
+        emit sculptChanged();
+        return;
+    }
+
+    if (m_extractReply) {
+        QNetworkReply *old = m_extractReply.data();
+        m_extractReply = nullptr;
+        old->disconnect(this);
+        old->abort();
+        old->deleteLater();
+    }
+
+    const auto &pk = *m_pack;
+    const int dAnchor = semanticAnchorTap();
+    const int anchorBlock = (dAnchor >= 0 && dAnchor < static_cast<int>(pk.tapBlocks.size()))
+                                ? pk.tapBlocks[static_cast<std::size_t>(dAnchor)]
+                                : 19;
+
+    QJsonObject payload;
+    payload["prompts"] = QJsonArray{q};
+    payload["blocks"] = QJsonArray{anchorBlock};
+    payload["pool"] = QStringLiteral("mean_no_bos");
+    payload["readout"] = QStringLiteral("final");
+    payload["add_bos"] = true;
+
+    QNetworkRequest req{QUrl(base + QStringLiteral("/v1/xenobrane/extract"))};
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    req.setTransferTimeout(15000);
+
+    m_sculptStatus = QString("Extracting \"%1\" at L%2…").arg(q.left(28)).arg(anchorBlock);
+    QNetworkReply *reply = m_net.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    m_extractReply = reply;
+    emit sculptChanged();
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply, q, dAnchor]() {
+        if (m_extractReply == reply) m_extractReply = nullptr;
+        const QByteArray body = reply->readAll();
+        const auto netErr = reply->error();
+        reply->deleteLater();
+
+        if (!m_pack || netErr != QNetworkReply::NoError || body.isEmpty()) {
+            m_sculptStatus = QString("Extract failed (%1)").arg(
+                netErr == QNetworkReply::NoError ? QStringLiteral("empty response") : QStringLiteral("server busy/offline"));
+            emit sculptChanged();
+            return;
+        }
+
+        const QJsonObject obj = QJsonDocument::fromJson(body).object();
+        const int H = m_pack->hiddenDim;
+        const QByteArray raw = QByteArray::fromBase64(obj.value("taps_f16_b64").toString().toLatin1());
+        if (raw.size() < static_cast<int>(sizeof(std::uint16_t)) * H) {
+            m_sculptStatus = QStringLiteral("Extract payload dimension mismatch");
+            emit sculptChanged();
+            return;
+        }
+
+        // 1. Decode [H] FP16 -> unit-L2 -> subtract muX[dAnchor] for zero-centered contrastive direction!
+        std::vector<float> h(static_cast<std::size_t>(H));
+        const auto *src16 = reinterpret_cast<const std::uint16_t *>(raw.constData());
+        double n2 = 0.0;
+        for (int i = 0; i < H; ++i) {
+            const float v = f16BitsToF32(src16[i]);
+            const float fv = std::isfinite(v) ? v : 0.f;
+            h[static_cast<std::size_t>(i)] = fv;
+            n2 += double(fv) * double(fv);
+        }
+        const float invN = 1.f / std::max(1e-8f, float(std::sqrt(n2)));
+
+        const auto &pk = *m_pack;
+        const float *muX = pk.muX.data() + static_cast<std::size_t>(dAnchor) * H;
+        std::vector<float> hCentered(static_cast<std::size_t>(H));
+        double cSq = 0.0;
+        for (int i = 0; i < H; ++i) {
+            const float d = h[static_cast<std::size_t>(i)] * invN - muX[i];
+            hCentered[static_cast<std::size_t>(i)] = d;
+            cSq += double(d) * double(d);
+        }
+
+        // 2. Project into 64-D Xenobrane via Plato's Key W_PK[dAnchor]
+        const float *wPk = pk.wPk.data() + static_cast<std::size_t>(dAnchor) * H * 64;
+        const float *muT = pk.muT.data() + static_cast<std::size_t>(dAnchor) * 64;
+        std::array<float, 64> z64{};
+        for (int k = 0; k < 64; ++k) z64[static_cast<std::size_t>(k)] = muT[k];
+        for (int i = 0; i < H; ++i) {
+            const float x = hCentered[static_cast<std::size_t>(i)];
+            const float *wRow = wPk + static_cast<std::size_t>(i) * 64;
+            for (int k = 0; k < 64; ++k) z64[static_cast<std::size_t>(k)] += x * wRow[k];
+        }
+        float zSq = 0.f;
+        for (int k = 0; k < 64; ++k) zSq += z64[static_cast<std::size_t>(k)] * z64[static_cast<std::size_t>(k)];
+        const float invZ = 1.f / std::max(1e-8f, std::sqrt(zSq));
+        for (int k = 0; k < 64; ++k) z64[static_cast<std::size_t>(k)] *= invZ;
+
+        // Normalize contrastive steering direction to exact unit-RMS
+        const double rms = std::sqrt(cSq / double(H) + 1e-12);
+        const float invRms = float(1.0 / std::max(1e-7, rms));
+        for (float &v : hCentered) v *= invRms;
+
+        // 3. Find Top-7 nearest concepts in the 10K map + exact 3D brane coordinates
+        const int C = pk.numConcepts;
+        const int nTop = std::min(7, C);
+        int topIdx[7]{};
+        float topVal[7];
+        for (int r = 0; r < nTop; ++r) topVal[r] = -9.f;
+        for (int i = 0; i < C; ++i) {
+            const float *u = pk.uXeno.data() + static_cast<std::size_t>(i) * 64;
+            float dot = 0.f;
+            for (int k = 0; k < 64; ++k) dot += u[k] * z64[static_cast<std::size_t>(k)];
+            if (dot > topVal[nTop - 1]) {
+                int pos = nTop - 1;
+                while (pos > 0 && dot > topVal[pos - 1]) {
+                    topVal[pos] = topVal[pos - 1];
+                    topIdx[pos] = topIdx[pos - 1];
+                    --pos;
+                }
+                topVal[pos] = dot;
+                topIdx[pos] = i;
+            }
+        }
+
+        float u3[3];
+        computeAttractorFromZ(z64.data(), u3);
+        float lon = 0.f, lat = 0.f;
+        unitToLonLat(u3[0], u3[1], u3[2], lon, lat);
+
+        m_hasLastExtracted = true;
+        m_lastExtractedLabel = q.left(34);
+        m_lastExtractedLon = lon;
+        m_lastExtractedLat = lat;
+        m_lastExtractedZ64 = z64;
+        m_lastExtractedVec = std::move(hCentered);
+
+        m_extractedMatches.clear();
+        {
+            QVariantMap exact;
+            exact["id"] = -1;
+            exact["isExtracted"] = true;
+            exact["name"] = m_lastExtractedLabel;
+            exact["domain"] = QStringLiteral("Exact 3072-D");
+            exact["color"] = QStringLiteral("#34d399");
+            exact["cos"] = 1.0;
+            m_extractedMatches.push_back(exact);
+        }
+        for (int r = 0; r < nTop; ++r) {
+            const int cid = topIdx[r];
+            const auto &c = pk.concepts[static_cast<std::size_t>(cid)];
+            QString colHex = QStringLiteral("#38bdf8");
+            if (c.domainIdx >= 0 && std::size_t(c.domainIdx) < pk.domains.size()) {
+                colHex = pk.domains[static_cast<std::size_t>(c.domainIdx)].color.name();
+            }
+            QVariantMap m;
+            m["id"] = cid;
+            m["isExtracted"] = false;
+            m["name"] = c.name;
+            m["domain"] = shortDomainName(c.domain);
+            m["color"] = colHex;
+            m["cos"] = double(topVal[r]);
+            m_extractedMatches.push_back(m);
+        }
+
+        // Automatically drop/highlight a draggable 3D sculpt handle right at this extracted concept!
+        addSculptPinFromExtracted(1.0);
+        if (nTop > 0) {
+            m_sculptStatus = QString("Mapped \"%1\" (near: %2 %3%4) · drag 3D orb ↑/↓")
+                                 .arg(m_lastExtractedLabel, pk.concepts[static_cast<std::size_t>(topIdx[0])].name,
+                                      topVal[0] >= 0.f ? "+" : "")
+                                 .arg(topVal[0], 0, 'f', 2);
+        } else {
+            m_sculptStatus = QString("Mapped \"%1\" · drag 3D orb ↑/↓").arg(m_lastExtractedLabel);
+        }
+        emit sculptChanged();
+        update();
+    });
+}
+
+void XenobraneFlightItem::addSculptPinFromExtracted(double initialStrength) {
+    if (!m_pack || !m_hasLastExtracted || static_cast<int>(m_lastExtractedVec.size()) != m_pack->hiddenDim) return;
+    const float str = float(std::clamp(initialStrength, kSculptMinStrength, kSculptMaxStrength));
+
+    for (auto &p : m_sculptPins) {
+        if (p.conceptId == -1 && p.label.compare(m_lastExtractedLabel, Qt::CaseInsensitive) == 0) {
+            p.lon = m_lastExtractedLon;
+            p.lat = m_lastExtractedLat;
+            p.z64 = m_lastExtractedZ64;
+            p.steerVec = m_lastExtractedVec;
+            p.strength = str;
+            p.hasNativeVec = true;
+            m_sculptPreviewActive = true;
+            syncFrame(true);
+            if (p.locked) syncSculptLocksToServer();
+            emit sculptPinsChanged();
+            emit sculptChanged();
+            update();
+            return;
+        }
+    }
+
+    SculptPin pin;
+    pin.id = QString("q_%1").arg(m_nextSculptId++);
+    pin.label = m_lastExtractedLabel;
+    pin.conceptId = -1;
+    pin.lon = m_lastExtractedLon;
+    pin.lat = m_lastExtractedLat;
+    pin.color = QColor("#34d399");
+    pin.strength = str;
+    pin.locked = false;
+    pin.hasNativeVec = true;
+    pin.z64 = m_lastExtractedZ64;
+    pin.steerVec = m_lastExtractedVec;
+    m_sculptPins.push_back(std::move(pin));
+    m_sculptPreviewActive = true;
+    syncFrame(true);
+    emit sculptPinsChanged();
+    emit sculptChanged();
+    update();
+}
+
+void XenobraneFlightItem::addSculptPinFromConcept(int conceptId, double initialStrength) {
+    if (!m_pack || conceptId < 0 || conceptId >= m_pack->numConcepts) return;
+    const auto &pk = *m_pack;
+    const float str = float(std::clamp(initialStrength, kSculptMinStrength, kSculptMaxStrength));
+
+    for (auto &p : m_sculptPins) {
+        if (p.conceptId == conceptId) {
+            p.strength = str;
+            m_sculptPreviewActive = true;
+            syncFrame(true);
+            if (p.locked) syncSculptLocksToServer();
+            emit sculptPinsChanged();
+            emit sculptChanged();
+            update();
+            return;
+        }
+    }
+
+    std::array<float, 64> z64{};
+    const float *u = pk.uXeno.data() + static_cast<std::size_t>(conceptId) * 64;
+    std::memcpy(z64.data(), u, 64 * sizeof(float));
+
+    std::vector<float> steerVec = buildContrastiveVecFromZ64(z64.data());
+    if (static_cast<int>(steerVec.size()) != pk.hiddenDim) return;
+
+    const auto &c = pk.concepts[static_cast<std::size_t>(conceptId)];
+    QColor col("#34d399");
+    if (c.domainIdx >= 0 && std::size_t(c.domainIdx) < pk.domains.size()) {
+        col = pk.domains[static_cast<std::size_t>(c.domainIdx)].color;
+    }
+
+    SculptPin pin;
+    pin.id = QString("c_%1").arg(conceptId);
+    pin.label = c.name.left(30);
+    pin.conceptId = conceptId;
+    pin.lon = pk.lon[static_cast<std::size_t>(conceptId)];
+    pin.lat = pk.lat[static_cast<std::size_t>(conceptId)];
+    pin.color = col;
+    pin.strength = str;
+    pin.locked = false;
+    pin.hasNativeVec = false;
+    pin.z64 = z64;
+    pin.steerVec = std::move(steerVec);
+    m_sculptPins.push_back(std::move(pin));
+    m_sculptPreviewActive = true;
+    m_sculptStatus = QString("Sculpt handle on \"%1\" (W_PK^+) · drag 3D orb ↑/↓").arg(c.name.left(28));
+    syncFrame(true);
+    emit sculptPinsChanged();
+    emit sculptChanged();
+    update();
+}
+
+void XenobraneFlightItem::setSculptPinStrength(const QString &pinId, double strength, bool commitLock) {
+    const float next = float(std::clamp(strength, kSculptMinStrength, kSculptMaxStrength));
+    for (auto &p : m_sculptPins) {
+        if (p.id == pinId) {
+            const bool changed = std::abs(p.strength - next) >= 1e-4f;
+            if (changed) {
+                p.strength = next;
+                m_sculptPreviewActive = true;
+                syncFrame(false);
+                emit sculptPinStrengthChanged(p.id, double(p.strength));
+                update();
+            }
+            if (commitLock && p.locked) {
+                syncSculptLocksToServer(/*forceClear=*/lockedPinCount() == 0);
+                emit sculptChanged();
+            }
+            return;
+        }
+    }
+}
+
+void XenobraneFlightItem::toggleSculptPinLock(const QString &pinId) {
+    for (auto &p : m_sculptPins) {
+        if (p.id == pinId) {
+            p.locked = !p.locked;
+            if (p.locked && std::abs(p.strength) < 0.08f) {
+                p.strength = 1.0f;
+                m_sculptPreviewActive = true;
+                syncFrame(false);
+            }
+            syncSculptLocksToServer(/*forceClear=*/lockedPinCount() == 0);
+            emit sculptPinsChanged();
+            emit sculptChanged();
+            update();
+            return;
+        }
+    }
+}
+
+void XenobraneFlightItem::removeSculptPin(const QString &pinId) {
+    bool removedLocked = false;
+    for (auto it = m_sculptPins.begin(); it != m_sculptPins.end(); ++it) {
+        if (it->id == pinId) {
+            removedLocked = it->locked;
+            m_sculptPins.erase(it);
+            break;
+        }
+    }
+    m_draggingPinIdx = -1;
+    m_hoveredPinIdx = -1;
+    m_sculptPreviewActive = !m_sculptPins.empty();
+    if (removedLocked) {
+        syncSculptLocksToServer(/*forceClear=*/lockedPinCount() == 0);
+    }
+    syncFrame(true);
+    emit sculptPinsChanged();
+    emit sculptChanged();
+    update();
+}
+
+void XenobraneFlightItem::clearSculptPins() {
+    const bool hadLocks = (lockedPinCount() > 0);
+    m_sculptPins.clear();
+    m_draggingPinIdx = -1;
+    m_hoveredPinIdx = -1;
+    m_sculptPreviewActive = false;
+    m_sculptStatus.clear();
+    if (hadLocks) {
+        syncSculptLocksToServer(/*forceClear=*/true);
+    }
+    syncFrame(true);
+    emit sculptPinsChanged();
+    emit sculptChanged();
+    update();
+}
+
+void XenobraneFlightItem::clearGhostFork() {
+    if (m_ghostRibbon.empty() && m_branchStepIdx < 0) return;
+    m_ghostRibbon.clear();
+    m_branchStepIdx = -1;
+    m_branchSummary.clear();
+    emit sculptChanged();
+    update();
+}
+
+void XenobraneFlightItem::syncSculptLocksToServer(bool forceClear) {
+    const QString base = resolvedApiBaseUrl();
+    if (base.isEmpty()) return;
+
+    if (m_lockReply) {
+        QNetworkReply *old = m_lockReply.data();
+        m_lockReply = nullptr;
+        old->disconnect(this);
+        old->abort();
+        old->deleteLater();
+    }
+
+    QJsonObject payload;
+    QJsonArray pinsArr;
+    for (const auto &p : m_sculptPins) {
+        if (p.locked && std::abs(p.strength) >= 0.05f && !p.steerVec.empty()) {
+            pinsArr.push_back(serializeSculptPinJson(p));
+        }
+    }
+    if (forceClear || pinsArr.isEmpty()) {
+        payload["clear"] = true;
+    } else {
+        payload["pins"] = pinsArr;
+    }
+
+    QNetworkRequest req{QUrl(base + QStringLiteral("/v1/xenobrane/sculpt_locks"))};
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    req.setTransferTimeout(10000);
+
+    const int nLocked = pinsArr.size();
+    QNetworkReply *reply = m_net.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    m_lockReply = reply;
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply, nLocked]() {
+        if (m_lockReply == reply) m_lockReply = nullptr;
+        const QByteArray body = reply->readAll();
+        const auto netErr = reply->error();
+        reply->deleteLater();
+        if (netErr == QNetworkReply::NoError && !body.isEmpty()) {
+            const QJsonObject obj = QJsonDocument::fromJson(body).object();
+            if (obj.value("ok").toBool(false)) {
+                m_sculptStatus = (nLocked == 0)
+                                     ? QStringLiteral("All global concept locks cleared")
+                                     : QString("LOCKED %1 concept%2 globally (live on GPU)")
+                                           .arg(nLocked)
+                                           .arg(nLocked == 1 ? "" : "s");
+            }
+        } else {
+            m_sculptStatus = QStringLiteral("Failed to sync global locks to server");
+        }
+        emit sculptChanged();
+    });
+}
+
+void XenobraneFlightItem::runBranchFromCurrentToken() {
+    if (!m_pack || m_steps.empty() || m_branchReply) return;
+    const QString base = resolvedApiBaseUrl();
+    if (base.isEmpty()) {
+        m_sculptStatus = QStringLiteral("Cannot branch: server is offline or model unloaded");
+        emit sculptChanged();
+        return;
+    }
+
+    const int nT = static_cast<int>(m_steps.size());
+    const int curIdx = std::clamp(int(std::round(m_playT)), 0, nT - 1);
+    const int branchPos = m_steps[static_cast<std::size_t>(curIdx)].pos;
+
+    // 1. Snapshot original trajectory into translucent Ghost Fork Ribbon before truncating
+    m_ghostRibbon.clear();
+    m_ghostRibbon.reserve(static_cast<std::size_t>(nT));
+    for (int i = 0; i < nT; ++i) {
+        m_ghostRibbon.push_back(m_steps[static_cast<std::size_t>(i)].pos3);
+    }
+    m_branchStepIdx = curIdx;
+
+    // 2. Truncate flight to [0..curIdx] and prepare for seamless ITAP continuation at pos = branchPos + 1
+    clearPeakDecodeState();
+    while (static_cast<int>(m_steps.size()) > curIdx + 1) {
+        m_steps.pop_back();
+    }
+    m_lastIngestedPos = branchPos;
+    m_playT = double(curIdx);
+    m_liveFollow = true;
+    m_playingFlight = false;
+    m_sculptPreviewActive = false;  // Let real post-branch activations paint the terrain!
+    rebuildTokenList();
+    syncFrame(true);
+
+    // 3. Serialize ONLY unlocked non-zero pins (locked pins are already active in server base_specs!)
+    QJsonArray pinsArr;
+    QStringList descParts;
+    for (const auto &p : m_sculptPins) {
+        if (std::abs(p.strength) < 0.05f || p.steerVec.empty()) continue;
+        if (!p.locked) {
+            pinsArr.push_back(serializeSculptPinJson(p));
+        }
+        descParts.push_back(QString("%1%2 %3%4")
+                                .arg(p.strength >= 0.f ? "+" : "")
+                                .arg(p.strength, 0, 'f', 1)
+                                .arg(p.label.left(18))
+                                .arg(p.locked ? " [LOCK]" : ""));
+    }
+    m_branchSummary = descParts.isEmpty() ? QStringLiteral("resample") : descParts.join(", ");
+
+    QJsonObject payload;
+    payload["branch_at_pos"] = branchPos;
+    payload["mode"] = m_sculptMode;
+    payload["max_tokens"] = 512;
+    payload["suppress_prefill_taps"] = true;
+    payload["pins"] = pinsArr;
+
+    QNetworkRequest req{QUrl(base + QStringLiteral("/v1/xenobrane/branch_steer"))};
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    req.setTransferTimeout(180000);
+
+    m_sculptStatus = QString("Branching from tok %1 (pos %2) · %3…")
+                         .arg(curIdx + 1)
+                         .arg(branchPos)
+                         .arg(m_branchSummary.left(42));
+    QNetworkReply *reply = m_net.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    m_branchReply = reply;
+    emit sculptChanged();
+    update();
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply, curIdx]() {
+        if (m_branchReply == reply) m_branchReply = nullptr;
+        const QByteArray body = reply->readAll();
+        const auto netErr = reply->error();
+        reply->deleteLater();
+
+        if (netErr == QNetworkReply::NoError && !body.isEmpty()) {
+            const QJsonObject obj = QJsonDocument::fromJson(body).object();
+            if (obj.value("ok").toBool(false)) {
+                const int genN = obj.value("generated_tokens").toInt(0);
+                const double tps = obj.value("decode_tps").toDouble(0.0);
+                m_sculptStatus = QString("Forked +%1 tok from tok %2 (%3 tok/s) · %4")
+                                     .arg(genN)
+                                     .arg(curIdx + 1)
+                                     .arg(tps, 0, 'f', 1)
+                                     .arg(m_branchSummary.left(34));
+            } else {
+                m_sculptStatus = QString("Branch error: %1").arg(obj.value("error").toString("unknown"));
+            }
+        } else {
+            m_sculptStatus = QString("Branch request failed (HTTP/network error)");
+        }
+        emit sculptChanged();
+        update();
+    });
+}
+
+int XenobraneFlightItem::hitTestSculptHandle(const QPointF &pos) const {
+    int best = -1;
+    double bestDist = 18.0;
+    for (int i = 0; i < static_cast<int>(m_sculptPins.size()); ++i) {
+        const auto &p = m_sculptPins[static_cast<std::size_t>(i)];
+        if (!p.handleVisible) continue;
+        const double d = std::hypot(pos.x() - p.handleScr.x(), pos.y() - p.handleScr.y());
+        if (d < bestDist) {
+            bestDist = d;
+            best = i;
+        } else if (p.pillRect.adjusted(-3, -2, 3, 2).contains(pos) && best < 0) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+void XenobraneFlightItem::drawSculptHandles(QPainter *painter, int W, int H, float wEase) {
+    if (!m_pack || m_sculptPins.empty()) return;
+    QFont pf("monospace", 8, QFont::Bold);
+    QFontMetrics pfm(pf);
+
+    for (int i = 0; i < static_cast<int>(m_sculptPins.size()); ++i) {
+        auto &pin = m_sculptPins[static_cast<std::size_t>(i)];
+        pin.handleVisible = false;
+
+        const float hSurf = sampleGrid(m_curZAct, pin.lon, pin.lat);
+        // Orb floats above surface and moves vertically with strength so dragging up/down feels direct!
+        const float hOrb = hSurf + 0.20f + 0.12f * clampf(pin.strength, -1.2f, 2.5f);
+
+        float bwx, bwy, bwz, brx, bry, brz, bsx, bsy, bzd;
+        mapWorldPos(pin.lon, pin.lat, hSurf + 0.015f, 0.f, kActiveHScale, wEase, bwx, bwy, bwz);
+        rotWorld(bwx, bwy, bwz, brx, bry, brz);
+        if (wEase > 0.55f && brz < -0.10f) continue;
+        if (!projectPt(brx, bry, brz, float(W), float(H), wEase, bsx, bsy, bzd)) continue;
+
+        float hwx, hwy, hwz, hrx, hry, hrz, hsx, hsy, hzd;
+        mapWorldPos(pin.lon, pin.lat, hOrb, 0.f, kActiveHScale, wEase, hwx, hwy, hwz);
+        rotWorld(hwx, hwy, hwz, hrx, hry, hrz);
+        if (!projectPt(hrx, hry, hrz, float(W), float(H), wEase, hsx, hsy, hzd)) continue;
+
+        const QPointF basePt(bsx, bsy);
+        const QPointF orbPt(hsx, hsy);
+        const bool isPos = (pin.strength > 0.04f);
+        const bool isNeg = (pin.strength < -0.04f);
+        const bool isActive = (m_draggingPinIdx == i || m_hoveredPinIdx == i);
+
+        QColor col = isPos ? (pin.locked ? QColor("#fbbf24") : QColor("#34d399"))
+                           : (isNeg ? (pin.locked ? QColor("#c084fc") : QColor("#818cf8"))
+                                    : QColor("#cbd5e1"));
+
+        // 1. Base footprint ring on brane terrain
+        const double baseR = isNeg ? 10.5 : 8.5;
+        painter->setBrush(Qt::NoBrush);
+        painter->setPen(QPen(col, isActive ? 2.2 : 1.5, isNeg ? Qt::DashLine : Qt::SolidLine));
+        painter->drawEllipse(basePt, baseR, baseR * 0.62);
+
+        // 2. Vertical glowing sculpt energy stem
+        const double beamW = 2.0 + 1.4 * std::min(2.0, double(std::abs(pin.strength)));
+        QColor glowCol = col;
+        glowCol.setAlpha(95);
+        painter->setPen(QPen(glowCol, beamW + 4.0, Qt::SolidLine, Qt::RoundCap));
+        painter->drawLine(basePt, orbPt);
+        painter->setPen(QPen(col, beamW, Qt::SolidLine, Qt::RoundCap));
+        painter->drawLine(basePt, orbPt);
+
+        // 3. Draggable 3D orb handle + pulsing lock/hover halo
+        const double orbR = isActive ? 8.8 : 7.4;
+        if (pin.locked || isActive) {
+            const double pulse = orbR + 3.2 + 1.8 * std::sin(m_animSec * 7.0 + i);
+            painter->setBrush(Qt::NoBrush);
+            painter->setPen(QPen(col, pin.locked ? 2.0 : 1.5));
+            painter->drawEllipse(orbPt, pulse, pulse);
+        }
+        painter->setBrush(QColor(18, 9, 13, 245));
+        painter->setPen(QPen(col, isActive ? 2.6 : 2.0));
+        painter->drawEllipse(orbPt, orbR, orbR);
+
+        // Crisp directional glyph inside handle orb
+        painter->setFont(pf);
+        painter->setPen(col);
+        const QString glyph = isPos ? QString::fromUtf8("▲")
+                                    : (isNeg ? QString::fromUtf8("▼") : QString::fromUtf8("≡"));
+        painter->drawText(QRectF(orbPt.x() - orbR, orbPt.y() - orbR, orbR * 2.0, orbR * 2.0),
+                          Qt::AlignCenter, glyph);
+
+        // 4. Floating tag pill beside handle orb
+        const QString strTxt = QString("%1%2")
+                                   .arg(pin.strength >= 0.f ? "+" : "")
+                                   .arg(pin.strength, 0, 'f', 1);
+        const QString tag = QString("%1 %2%3%4")
+                                .arg(isNeg ? QString::fromUtf8("⊘") : (isPos ? QString::fromUtf8("▲") : QStringLiteral("·")))
+                                .arg(strTxt)
+                                .arg(QStringLiteral(" ") + pin.label.left(20))
+                                .arg(pin.locked ? QStringLiteral(" [LOCK]") : QString());
+        const double tw = pfm.horizontalAdvance(tag) + 12.0;
+        const double th = 18.0;
+        double px = orbPt.x() + 13.0;
+        if (px + tw > W - 10.0) px = orbPt.x() - tw - 13.0;
+        const QRectF pill(std::clamp(px, 8.0, std::max(8.0, double(W) - tw - 8.0)),
+                          std::clamp(orbPt.y() - th * 0.5, 48.0, std::max(48.0, double(H) - th - 10.0)),
+                          tw, th);
+        painter->setBrush(QColor(18, 8, 13, 242));
+        painter->setPen(QPen(col, (pin.locked || isActive) ? 1.8 : 1.2));
+        painter->drawRoundedRect(pill, 4.0, 4.0);
+        painter->setPen(isActive ? QColor("#ffffff") : col);
+        painter->drawText(pill, Qt::AlignCenter, tag);
+
+        pin.baseScr = basePt;
+        pin.handleScr = orbPt;
+        pin.pillRect = pill;
+        pin.handleVisible = true;
+    }
+}
+
 void XenobraneFlightItem::updateSurfaceHover(bool triggerRepaint) {
     const bool prevValid = m_hoverSurfaceValid;
     const QString prevText = m_hoverText;
     const int prevLayerTag = m_hoveredLayerTag;
+    const int prevPinIdx = m_hoveredPinIdx;
+
+    m_hoveredPinIdx = -1;
+    if (m_hoverActive && !m_dragging && !m_rightDragging && m_draggingPinIdx < 0) {
+        m_hoveredPinIdx = hitTestSculptHandle(m_hoverPos);
+    }
+    if (m_hoveredPinIdx >= 0 && m_hoveredPinIdx < static_cast<int>(m_sculptPins.size())) {
+        const auto &pin = m_sculptPins[static_cast<std::size_t>(m_hoveredPinIdx)];
+        m_peakDwellTimer.stop();
+        m_dwellTargetKey.clear();
+        m_activePeakKey.clear();
+        m_hoveredLayerTag = -1;
+        m_hoverSurfaceValid = false;
+        m_hoverSpikes.clear();
+        m_hoverConcepts.clear();
+        m_hoverText = QString("Drag ↑ excite / ↓ ablate: %1 (%2%3)%4")
+                          .arg(pin.label, pin.strength >= 0.f ? "+" : "")
+                          .arg(pin.strength, 0, 'f', 1)
+                          .arg(pin.locked ? QStringLiteral(" [LOCKED]") : QString());
+        setCursor(Qt::SizeVerCursor);
+        if (prevValid != m_hoverSurfaceValid || prevText != m_hoverText ||
+            prevLayerTag != m_hoveredLayerTag || prevPinIdx != m_hoveredPinIdx) {
+            emit hoverChanged();
+            if (triggerRepaint) update();
+        }
+        return;
+    }
 
     m_hoveredLayerTag = -1;
-    if (m_hoverActive && !m_dragging && !m_rightDragging) {
+    if (m_hoverActive && !m_dragging && !m_rightDragging && m_draggingPinIdx < 0) {
         for (const auto &lt : m_layerTagHits) {
             if (lt.rect.adjusted(-3, -2, 3, 2).contains(m_hoverPos)) {
                 m_hoveredLayerTag = lt.layerIdx;
@@ -2887,8 +3737,8 @@ void XenobraneFlightItem::drawFocusInspectorCard(QPainter *painter, int W, int H
         painter->setFont(tinyFont);
         painter->setPen(QColor("#9c7880"));
         const QString hint = (m_pinnedConceptId == primaryId)
-                                 ? QString::fromUtf8("★ Pinned — click to unpin")
-                                 : QString::fromUtf8("Click peak to pin ★");
+                                 ? QString::fromUtf8("★ Pinned · Shift+Click to sculpt ▲/▼")
+                                 : QString::fromUtf8("Click: pin ★ · Shift+Click: sculpt ▲/▼");
         painter->drawText(QRectF(bx + 10.0, by + cardH - 14.0, cardW - 20.0, 12.0),
                           Qt::AlignVCenter | Qt::AlignLeft, hint);
         return;
@@ -2998,8 +3848,8 @@ void XenobraneFlightItem::drawFocusInspectorCard(QPainter *painter, int W, int H
         painter->setFont(tinyFont);
         painter->setPen(QColor("#9c7880"));
         const QString hint = (m_pinnedConceptId == primaryId)
-                                 ? QString::fromUtf8("★ Pinned — click to unpin")
-                                 : QString::fromUtf8("Click spike to pin ★");
+                                 ? QString::fromUtf8("★ Pinned · Shift+Click to sculpt ▲/▼")
+                                 : QString::fromUtf8("Click: pin ★ · Shift+Click: sculpt ▲/▼");
         painter->drawText(QRectF(bx + 10.0, by + cardH - 14.0, cardW - 20.0, 12.0),
                           Qt::AlignVCenter | Qt::AlignLeft, hint);
     }
@@ -3161,8 +4011,61 @@ void XenobraneFlightItem::paint(QPainter *painter) {
         }
     }
 
-    // PASS 5B: Gold Token-by-Token Flight Ribbon (Token 0 -> playT) + Pulsing Spacecraft Beacon
+    // PASS 5B: Gold Token-by-Token Flight Ribbon + Counterfactual Ghost Fork Ribbon + Spacecraft Beacon
     if (m_showRibbon && nT > 0) {
+        // 5B-0: Translucent Counterfactual Ghost Tail (pre-branch original trajectory)
+        if (!m_ghostRibbon.empty() && m_branchStepIdx >= 0 &&
+            m_branchStepIdx < static_cast<int>(m_ghostRibbon.size())) {
+            bool hasPrevG = false;
+            QPointF prevG;
+            float prevLonG = 0.f;
+            QPointF lastGhostPt;
+            bool hasLastG = false;
+            QPen ghostPen(QColor(214, 194, 206, 130), 1.8, Qt::CustomDashLine, Qt::RoundCap);
+            ghostPen.setDashPattern({4.0, 4.0});
+            for (int gt = m_branchStepIdx; gt < static_cast<int>(m_ghostRibbon.size()); ++gt) {
+                const auto &gLayers = m_ghostRibbon[static_cast<std::size_t>(gt)];
+                if (dIdx >= static_cast<int>(gLayers.size())) continue;
+                const auto &u3 = gLayers[static_cast<std::size_t>(dIdx)];
+                float ln, lt;
+                unitToLonLat(u3[0], u3[1], u3[2], ln, lt);
+                const float hS = sampleGrid(m_curZAct, ln, lt);
+                float wx, wy, wz, rx, ry, rz, sx, sy, zd;
+                mapWorldPos(ln, lt, hS + 0.035f, 0.f, kActiveHScale, wEase, wx, wy, wz);
+                rotWorld(wx, wy, wz, rx, ry, rz);
+                if (wEase > 0.55f && rz < -0.05f) { hasPrevG = false; continue; }
+                if (!projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) { hasPrevG = false; continue; }
+                const QPointF gp(sx, sy);
+                if (hasPrevG && (wEase > 0.5f || std::abs(ln - prevLonG) < 0.95f)) {
+                    painter->setPen(ghostPen);
+                    painter->drawLine(prevG, gp);
+                }
+                painter->setPen(Qt::NoPen);
+                painter->setBrush(QColor(214, 194, 206, 110));
+                painter->drawEllipse(gp, 1.8, 1.8);
+                prevG = gp;
+                prevLonG = ln;
+                hasPrevG = true;
+                lastGhostPt = gp;
+                hasLastG = true;
+            }
+            if (hasLastG && lastGhostPt.x() > 16 && lastGhostPt.x() < W - 76 &&
+                lastGhostPt.y() > 54 && lastGhostPt.y() < H - 30) {
+                QFont gf("monospace", 7, QFont::Bold);
+                painter->setFont(gf);
+                QFontMetrics gfm(gf);
+                const QString gLbl = QStringLiteral("ORIG TRAIL");
+                const QRectF gRect(lastGhostPt.x() + 6.0, lastGhostPt.y() - 7.0,
+                                   gfm.horizontalAdvance(gLbl) + 8.0, 14.0);
+                painter->setBrush(QColor(18, 9, 13, 195));
+                painter->setPen(QPen(QColor(214, 194, 206, 140), 0.9));
+                painter->drawRoundedRect(gRect, 3.0, 3.0);
+                painter->setPen(QColor(226, 208, 218, 205));
+                painter->drawText(gRect, Qt::AlignCenter, gLbl);
+            }
+        }
+
+        const bool hasFork = (!m_ghostRibbon.empty() && m_branchStepIdx >= 0);
         bool hasPrev = false;
         QPointF prevP;
         float prevLon = 0.f;
@@ -3178,15 +4081,42 @@ void XenobraneFlightItem::paint(QPainter *painter) {
             if (!projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) { hasPrev = false; continue; }
 
             const QPointF pp(sx, sy);
+            const bool isBranchedSeg = (hasFork && t > m_branchStepIdx);
             if (hasPrev && (wEase > 0.5f || std::abs(ln - prevLon) < 0.95f)) {
                 const float age = float(t + 1) / float(tCur + 1);
-                QColor col(251, 191, 36, int((0.24f + 0.72f * age) * 255.f));
-                painter->setPen(QPen(col, 1.3 + 2.1 * age, Qt::SolidLine, Qt::RoundCap));
+                QColor col = isBranchedSeg
+                                 ? QColor(52, 211, 153, int((0.40f + 0.60f * age) * 255.f))
+                                 : QColor(251, 191, 36, int((0.24f + 0.72f * age) * 255.f));
+                painter->setPen(QPen(col, (isBranchedSeg ? 1.8 : 1.3) + 2.1 * age, Qt::SolidLine, Qt::RoundCap));
                 painter->drawLine(prevP, pp);
             }
             painter->setPen(Qt::NoPen);
-            painter->setBrush(QColor(253, 224, 71, 175));
-            painter->drawEllipse(pp, 2.2, 2.2);
+            painter->setBrush(isBranchedSeg ? QColor(56, 189, 248, 220) : QColor(253, 224, 71, 175));
+            painter->drawEllipse(pp, isBranchedSeg ? 2.6 : 2.2, isBranchedSeg ? 2.6 : 2.2);
+
+            // Glowing FORK diamond right at the counterfactual branch point
+            if (hasFork && t == m_branchStepIdx) {
+                const QPolygonF dia = {
+                    QPointF(pp.x(), pp.y() - 6.5),
+                    QPointF(pp.x() + 6.5, pp.y()),
+                    QPointF(pp.x(), pp.y() + 6.5),
+                    QPointF(pp.x() - 6.5, pp.y())
+                };
+                painter->setBrush(QColor("#38bdf8"));
+                painter->setPen(QPen(QColor("#ffffff"), 1.6));
+                painter->drawPolygon(dia);
+
+                QFont ff("monospace", 7, QFont::Bold);
+                painter->setFont(ff);
+                QFontMetrics ffm(ff);
+                const QString fLbl = QString::fromUtf8("⑂ FORK");
+                const QRectF fRect(pp.x() + 8.0, pp.y() - 8.0, ffm.horizontalAdvance(fLbl) + 8.0, 15.0);
+                painter->setBrush(QColor(12, 22, 30, 232));
+                painter->setPen(QPen(QColor("#38bdf8"), 1.1));
+                painter->drawRoundedRect(fRect, 3.0, 3.0);
+                painter->setPen(QColor("#7dd3fc"));
+                painter->drawText(fRect, Qt::AlignCenter, fLbl);
+            }
             prevP = pp;
             prevLon = ln;
             hasPrev = true;
@@ -3201,16 +4131,18 @@ void XenobraneFlightItem::paint(QPainter *painter) {
         rotWorld(wx, wy, wz, rx, ry, rz);
         if ((wEase < 0.55f || rz > -0.05f) && projectPt(rx, ry, rz, float(W), float(H), wEase, sx, sy, zd)) {
             const QPointF bp(sx, sy);
+            const bool beaconBranched = (hasFork && tCur > m_branchStepIdx);
             if (hasPrev && (wEase > 0.5f || std::abs(bln - prevLon) < 0.95f)) {
-                painter->setPen(QPen(QColor("#fef08a"), 2.8, Qt::SolidLine, Qt::RoundCap));
+                painter->setPen(QPen(beaconBranched ? QColor("#34d399") : QColor("#fef08a"), 2.8,
+                                     Qt::SolidLine, Qt::RoundCap));
                 painter->drawLine(prevP, bp);
             }
             const double pulse = 7.5 + 2.6 * std::sin(m_animSec * 8.0);
             painter->setBrush(Qt::NoBrush);
-            painter->setPen(QPen(QColor(253, 224, 71, 175), 2.0));
+            painter->setPen(QPen(beaconBranched ? QColor(52, 211, 153, 195) : QColor(253, 224, 71, 175), 2.0));
             painter->drawEllipse(bp, pulse, pulse);
             painter->setBrush(Qt::white);
-            painter->setPen(QPen(QColor("#f59e0b"), 2.0));
+            painter->setPen(QPen(beaconBranched ? QColor("#38bdf8") : QColor("#f59e0b"), 2.0));
             painter->drawEllipse(bp, 4.4, 4.4);
         }
     }
@@ -3403,6 +4335,9 @@ void XenobraneFlightItem::paint(QPainter *painter) {
         painter->drawText(pinnedBox, Qt::AlignCenter, pinnedTag);
     }
 
+    // PASS 5E-bis: Interactive 3D Concept Sculpt & Lock Drag Handles
+    drawSculptHandles(painter, W, H, wEase);
+
     // PASS 5F: Hover-to-Focus Active Brane Spike Inspector (always crisp & on top!)
     if (m_sidebarHoverId >= 0 && m_sidebarHoverId < pk.numConcepts) {
         const int sid = m_sidebarHoverId;
@@ -3500,10 +4435,11 @@ void XenobraneFlightItem::hoverLeaveEvent(QHoverEvent *) {
     m_dwellTargetKey.clear();
     m_activePeakKey.clear();
     m_hoveredLayerTag = -1;
+    m_hoveredPinIdx = -1;
     m_hoverSurfaceValid = false;
     m_hoverSpikes.clear();
     m_hoverConcepts.clear();
-    setCursor(Qt::ArrowCursor);
+    if (m_draggingPinIdx < 0) setCursor(Qt::ArrowCursor);
     if (!m_hoverText.isEmpty()) {
         m_hoverText.clear();
     }
@@ -3516,6 +4452,16 @@ void XenobraneFlightItem::mousePressEvent(QMouseEvent *event) {
     m_lastMouse = event->position();
     m_dragMoved = false;
     if (event->button() == Qt::LeftButton) {
+        const int hitPin = hitTestSculptHandle(event->position());
+        if (hitPin >= 0 && hitPin < static_cast<int>(m_sculptPins.size())) {
+            m_draggingPinIdx = hitPin;
+            m_hoveredPinIdx = hitPin;
+            m_dragPinStartStrength = double(m_sculptPins[static_cast<std::size_t>(hitPin)].strength);
+            m_sculptPreviewActive = true;
+            setCursor(Qt::SizeVerCursor);
+            update();
+            return;
+        }
         m_dragging = true;
     } else if (event->button() == Qt::RightButton) {
         m_rightDragging = true;
@@ -3523,6 +4469,34 @@ void XenobraneFlightItem::mousePressEvent(QMouseEvent *event) {
 }
 
 void XenobraneFlightItem::mouseMoveEvent(QMouseEvent *event) {
+    if (m_draggingPinIdx >= 0 && m_draggingPinIdx < static_cast<int>(m_sculptPins.size())) {
+        const QPointF cur = event->position();
+        m_lastMouse = cur;
+        if ((cur - m_pressPos).manhattanLength() > 3.0) {
+            m_dragMoved = true;
+        }
+        // Drag UP -> stronger excitation (+); drag DOWN -> stronger directional ablation (-)
+        const double dy = m_pressPos.y() - cur.y();
+        double nextStr = std::clamp(m_dragPinStartStrength + dy * 0.015, kSculptMinStrength, kSculptMaxStrength);
+        if (std::abs(nextStr) < 0.06) nextStr = 0.0;
+        auto &pin = m_sculptPins[static_cast<std::size_t>(m_draggingPinIdx)];
+        if (std::abs(double(pin.strength) - nextStr) > 1e-3) {
+            pin.strength = float(nextStr);
+            m_sculptPreviewActive = true;
+            m_hoverText = QString("Sculpting %1: %2%3%4")
+                              .arg(pin.label, pin.strength >= 0.f ? "+" : "")
+                              .arg(pin.strength, 0, 'f', 1)
+                              .arg(pin.strength < -0.04f ? QStringLiteral(" (ablate ⊘)")
+                                                         : (pin.strength > 0.04f ? QStringLiteral(" (excite ▲)")
+                                                                                 : QStringLiteral(" (neutral)")));
+            syncFrame(false);
+            emit hoverChanged();
+            emit sculptPinStrengthChanged(pin.id, double(pin.strength));
+            update();
+        }
+        return;
+    }
+
     if (!m_dragging && !m_rightDragging) return;
     const QPointF cur = event->position();
     const QPointF delta = cur - m_lastMouse;
@@ -3544,6 +4518,23 @@ void XenobraneFlightItem::mouseMoveEvent(QMouseEvent *event) {
 
 void XenobraneFlightItem::mouseReleaseEvent(QMouseEvent *event) {
     if (event->button() == Qt::LeftButton) {
+        if (m_draggingPinIdx >= 0) {
+            const int pinIdx = m_draggingPinIdx;
+            m_draggingPinIdx = -1;
+            const bool wasLocked = (pinIdx < static_cast<int>(m_sculptPins.size()) &&
+                                    m_sculptPins[static_cast<std::size_t>(pinIdx)].locked);
+            if (wasLocked) {
+                syncSculptLocksToServer(/*forceClear=*/lockedPinCount() == 0);
+            }
+            if (m_hoverActive) {
+                m_hoverPos = event->position();
+                updateSurfaceHover();
+            } else {
+                setCursor(Qt::ArrowCursor);
+                update();
+            }
+            return;
+        }
         const bool wasClick = m_dragging && !m_dragMoved;
         m_dragging = false;
         if (wasClick) {
@@ -3554,9 +4545,13 @@ void XenobraneFlightItem::mouseReleaseEvent(QMouseEvent *event) {
                     return;
                 }
             }
-            // 2. Click on a hovered active-brane spike -> pin / unpin ★ beacon (+ immediate SelfIE decode on active peaks)
+            // 2. Click on a hovered active-brane spike -> Shift+Click drops 3D sculpt handle; plain click pins ★ beacon
             if (m_hoverSurfaceValid && !m_hoverSpikes.empty()) {
                 const int cid = m_hoverSpikes[0].conceptId;
+                if (event->modifiers() & Qt::ShiftModifier) {
+                    addSculptPinFromConcept(cid, 1.0);
+                    return;
+                }
                 const float localPeakH = std::max(m_hoverH, m_hoverSpikes[0].height);
                 if (m_pack && !m_steps.empty() && m_selfIeEnabled && !m_decodeEndpoint.isEmpty() &&
                     localPeakH >= kSelfIeSpikeThreshold) {
